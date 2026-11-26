@@ -6,6 +6,7 @@
 #include "GS/GSGL.h"
 #include "GS/GSPerfMon.h"
 #include "GS/GSUtil.h"
+#include "Stereo.h" // pcsx2gs (Kamite): VR stereo (compat/Stereo.cpp)
 
 #include "common/Console.h"
 #include "common/BitUtils.h"
@@ -2598,6 +2599,36 @@ void GSState::FlushPrim()
 			Console.Warning("GS: Possible invalid draw, Frame PSM %x ZPSM %x", m_context->FRAME.PSM, m_context->ZBUF.PSM);
 		}
 #endif
+		// pcsx2gs (Kamite): VR stereo re-projects the draw for the eye being drawn (the carried-over vertices were
+		// copied above, untouched).
+		if (pcsx2gs::stereo::On())
+		{
+			pcsx2gs::stereo::DrawCtx d;
+			d.verts = vtx_buff.buff;
+			d.nverts = vtx_buff.tail;
+			d.indices = idx_buff.buff;
+			d.nindices = idx_buff.tail;
+			d.prim_class = static_cast<int>(GSUtil::GetPrimClass(PRIM->PRIM));
+			d.tme = PRIM->TME;
+			d.fst = PRIM->FST;
+			d.frame_fbp = m_context->FRAME.FBP;
+			d.frame_fbw = m_context->FRAME.FBW;
+			d.frame_psm = m_context->FRAME.PSM;
+			d.zbuf_zbp = m_context->ZBUF.ZBP;
+			d.zbuf_zmsk = m_context->ZBUF.ZMSK;
+			d.tex_tbp = m_context->TEX0.TBP0;
+			d.ofx = static_cast<int>(m_context->XYOFFSET.OFX);
+			d.ofy = static_cast<int>(m_context->XYOFFSET.OFY);
+			d.scax0 = m_context->SCISSOR.SCAX0;
+			d.scax1 = m_context->SCISSOR.SCAX1;
+			d.scay0 = m_context->SCISSOR.SCAY0;
+			d.scay1 = m_context->SCISSOR.SCAY1;
+			d.dispfb[0] = m_regs->PMODE.EN1 ? m_regs->DISP[0].DISPFB.FBP : 0xFFFFFFFFu;
+			d.dispfb[1] = m_regs->PMODE.EN2 ? m_regs->DISP[1].DISPFB.FBP : 0xFFFFFFFFu;
+			d.disp_fbw = m_regs->PMODE.EN2 ? m_regs->DISP[1].DISPFB.FBW : m_regs->DISP[0].DISPFB.FBW;
+			pcsx2gs::stereo::PrepareDraw(d);
+		}
+
 		// Update scissor, it may have been modified by a previous draw
 		m_env.CTXT[PRIM->CTXT].UpdateScissor();
 		m_vt.Update(vtx_buff.buff, idx_buff.buff, vtx_buff.tail, idx_buff.tail, GSUtil::GetPrimClass(PRIM->PRIM));
@@ -7664,3 +7695,92 @@ void GSState::GSPCRTCRegs::CalculateDisplayOffset(bool scanmask)
 	}
 }
 
+
+// pcsx2gs (Kamite): VR stereo's state carry-over (GSState.h KamiteState).
+bool GSState::KamiteSaveState(KamiteState& s)
+{
+	s.env = m_env;
+	s.prev_env = m_prev_env;
+	s.v = m_v;
+	s.q = m_q;
+	for (int i = 0; i < 4; i++)
+		s.path[i] = m_path[i];
+	s.vertex_buffer = static_cast<int>(m_vertex - m_vertex_buffers);
+	s.head = m_vertex->head;
+	s.tail = m_vertex->tail;
+	s.next = m_vertex->next;
+	s.xy_tail = m_vertex->xy_tail;
+	for (int i = 0; i < 4; i++)
+		s.xy[i] = m_vertex->xy[i];
+	s.xyhead = m_vertex->xyhead;
+	const bool fits = !GSConfig.UserHacks_DrawBuffering || m_used_buffers_idx <= 1;
+	const u32 nv = std::max(m_vertex->next, m_vertex->tail);
+	s.verts.assign(m_vertex->buff, m_vertex->buff + nv);
+	s.indices.assign(m_index->buff, m_index->buff + m_index->tail);
+	s.tr_x = m_tr.x;
+	s.tr_y = m_tr.y;
+	s.tr_w = m_tr.w;
+	s.tr_h = m_tr.h;
+	s.tr_start = m_tr.start;
+	s.tr_end = m_tr.end;
+	s.tr_total = m_tr.total;
+	s.tr_rect = m_tr.rect;
+	s.tr_blit = m_tr.m_blit;
+	s.tr_pos = m_tr.m_pos;
+	s.tr_reg = m_tr.m_reg;
+	s.tr_write = m_tr.write;
+	s.why = (m_tr.end != m_tr.start ? 4 : 0) |
+			(m_draw_env != &m_env ? 8 : 0) | ((GSConfig.UserHacks_DrawBuffering && m_used_buffers_idx > 1) ? 16 : 0);
+	return fits && m_tr.end == m_tr.start && m_draw_env == &m_env;
+}
+
+void GSState::KamiteLoadState(const KamiteState& s)
+{
+	m_env = s.env;
+	m_prev_env = s.prev_env;
+	m_v = s.v;
+	m_q = s.q;
+	for (int i = 0; i < 4; i++)
+		m_path[i] = s.path[i];
+	m_current_buffer_idx = s.vertex_buffer;
+	m_vertex = &m_vertex_buffers[s.vertex_buffer];
+	m_index = &m_index_buffers[s.vertex_buffer];
+	m_vertex->head = s.head;
+	m_vertex->tail = s.tail;
+	m_vertex->next = s.next;
+	m_vertex->xy_tail = s.xy_tail;
+	for (int i = 0; i < 4; i++)
+		m_vertex->xy[i] = s.xy[i];
+	m_vertex->xyhead = s.xyhead;
+	if (!s.verts.empty())
+		std::memcpy(m_vertex->buff, s.verts.data(), sizeof(GSVertex) * s.verts.size());
+	if (!s.indices.empty())
+		std::memcpy(m_index->buff, s.indices.data(), sizeof(u16) * s.indices.size());
+	m_index->tail = static_cast<u32>(s.indices.size());
+	m_tr.x = s.tr_x;
+	m_tr.y = s.tr_y;
+	m_tr.w = s.tr_w;
+	m_tr.h = s.tr_h;
+	m_tr.start = s.tr_start;
+	m_tr.end = s.tr_end;
+	m_tr.total = s.tr_total;
+	m_tr.rect = s.tr_rect;
+	m_tr.m_blit = s.tr_blit;
+	m_tr.m_pos = s.tr_pos;
+	m_tr.m_reg = s.tr_reg;
+	m_tr.write = s.tr_write;
+	m_draw_env = &m_env;
+	PRIM = &m_env.PRIM;
+	UpdateContext();
+	UpdateVertexKick();
+	for (u32 i = 0; i < 2; i++)
+	{
+		m_env.CTXT[i].UpdateScissor();
+		m_env.CTXT[i].offset.fb = m_mem.GetOffset(m_env.CTXT[i].FRAME.Block(), m_env.CTXT[i].FRAME.FBW, m_env.CTXT[i].FRAME.PSM);
+		m_env.CTXT[i].offset.zb = m_mem.GetOffset(m_env.CTXT[i].ZBUF.Block(), m_env.CTXT[i].FRAME.FBW, m_env.CTXT[i].ZBUF.PSM);
+		m_env.CTXT[i].offset.fzb4 = m_mem.GetPixelOffset4(m_env.CTXT[i].FRAME, m_env.CTXT[i].ZBUF);
+	}
+	UpdateScissor();
+	m_mem.m_clut.Reset();
+	(PRIM->CTXT == 0) ? ApplyTEX0<0>(m_context->TEX0) : ApplyTEX0<1>(m_context->TEX0);
+}

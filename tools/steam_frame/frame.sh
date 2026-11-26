@@ -5,6 +5,8 @@
 #
 #   frame.sh install PACKAGE_DIR    claim, copy, register the Steam shortcut, hash-check, release
 #   frame.sh disc ISO               copy your disc image to the play folder (once; no booking: nothing is launched)
+#   frame.sh disc-link              the VR title: link the flat title's disc image and copy its settings (no copy of
+#                                   the disc)
 #   frame.sh claim [MINUTES]        book the Frame for a run (default 20)
 #   frame.sh start                  launch through Steam with a one-shot diag.env: GS snapshots every
 #                                   FRAME_SHOT_EVERY fields (default 600) into the test folder, stop after
@@ -21,14 +23,15 @@
 #
 # FRAME_HOST (default frame), FRAME_LOCK (default ~/.local/bin/frame-lock.sh), FRAME_SESSION (booking name),
 # FRAME_PURPOSE, FRAME_OUT (default ./frame-run), FRAME_TOOLS (where build.sh put xkey and vpad, ~/build/ghr-frame),
-# FRAME_DIAG_EXTRA (more diag.env lines).
+# FRAME_DIAG_EXTRA (more diag.env lines), FRAME_TITLE (default GodHandFrame; GodHandFrameVR is the VR title: the
+# same package, the launcher turns stereo on from the folder's name).
 set -euo pipefail
 
 host="${FRAME_HOST:-frame}"
 lock="${FRAME_LOCK:-$HOME/.local/bin/frame-lock.sh}"
 me="${FRAME_SESSION:-godhand-frame}"
 purpose="${FRAME_PURPOSE:-God Hand Frame port (flat): install and unattended run}"
-title=GodHandFrame
+title="${FRAME_TITLE:-GodHandFrame}"
 dir="/home/steamos/devkit-game/$title"
 state=".local/share/$title"
 test="$state/test"
@@ -110,6 +113,12 @@ disc)
     remote "mkdir -p ~/$state"
     rsync -a --info=progress2 "$iso" "$host:$state/disc.iso"
     remote "sha256sum ~/$state/disc.iso"
+    ;;
+disc-link)
+    [[ "$title" != GodHandFrame ]] || { echo "disc-link is for another title than GodHandFrame" >&2; exit 2; }
+    remote "mkdir -p ~/$state && test -f ~/.local/share/GodHandFrame/disc.iso && ln -sfn ../GodHandFrame/disc.iso ~/$state/disc.iso"
+    remote "cd ~/.local/share/GodHandFrame && for f in GHR.ini controls.ini; do test -f ~/$state/\$f || cp \$f ~/$state/\$f; done; test -d ~/$state/shadercache_pcsx2 || cp -r shadercache_pcsx2 ~/$state/ 2>/dev/null || true"
+    remote "ls -la ~/$state"
     ;;
 claim)
     claim "${2:-20}"

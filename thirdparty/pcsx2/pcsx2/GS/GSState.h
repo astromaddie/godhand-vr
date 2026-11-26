@@ -525,6 +525,31 @@ public:
 	int Freeze(freezeData* fd, bool sizeonly);
 	int Defrost(const freezeData* fd);
 
+	// pcsx2gs (Kamite): VR stereo (compat/Stereo.cpp) draws a field's GIF stream a second time for the other eye,
+	// from the GS state the field started with, and then puts back the state the first pass ended with.
+	struct KamiteState
+	{
+		GSDrawingEnvironment env, prev_env;
+		GSVertex v;
+		float q;
+		GIFPath path[4];
+		int vertex_buffer;
+		u32 head, tail, next, xy_tail;
+		GSVector4i xy[4], xyhead;
+		std::vector<GSVertex> verts; // the queue's vertices and indices not drawn yet
+		std::vector<u16> indices;
+		int tr_x, tr_y, tr_w, tr_h, tr_start, tr_end, tr_total;
+		GSVector4i tr_rect;
+		GIFRegBITBLTBUF tr_blit;
+		GIFRegTRXPOS tr_pos;
+		GIFRegTRXREG tr_reg;
+		bool tr_write;
+		u32 why; // KamiteSaveState's reasons, for the log
+	};
+	// False when the state can't be carried over (a transfer with data not yet written, draw buffering).
+	bool KamiteSaveState(KamiteState& s);
+	void KamiteLoadState(const KamiteState& s);
+
 	u8* GetRegsMem() const { return reinterpret_cast<u8*>(m_regs); }
 	void SetRegsMem(u8* basemem) { m_regs = reinterpret_cast<GSPrivRegSet*>(basemem); }
 

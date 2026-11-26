@@ -8,6 +8,7 @@
 #include "Config.h"
 #include "GS/GS.h"
 #include "GS/Renderers/Common/GSRenderer.h"
+#include "Stereo.h" // VR stereo: the field replay for the second eye
 #include "VKDxgiPresent.h" // before DX11, as GS.cpp: g_vkDxgiPresent, the DXGI swap chain under Vulkan
 #ifdef _WIN32
 #include "GS/Renderers/DX11/GSDevice11.h"
@@ -611,6 +612,7 @@ namespace
         const HostFpuMode fpu;
         if (!g_open)
             return;
+        pcsx2gs::stereo::Drop();
         GSclose();
         g_open = false;
     }
@@ -619,7 +621,10 @@ namespace
     {
         const HostFpuMode fpu;
         if (g_open && data && qwc)
+        {
+            pcsx2gs::stereo::Record(data, qwc);
             GSgifTransfer(data, qwc);
+        }
     }
 
     // PS2X_PRESENT_STATS=<file>: after each present, the swap chain's frame statistics (which present is on screen
@@ -702,6 +707,23 @@ namespace
             }
         }
         ApplyLiveOptions();
+        if (pcsx2gs::stereo::On())
+        {
+            pcsx2gs::stereo::FieldEnd();
+            // Once every 300 fields: the stereo counters, for runs nobody watches.
+            static uint64_t s_lastFields = 0;
+            const pcsx2gs::stereo::Stats s = pcsx2gs::stereo::GetStats();
+            if (s.fields - s_lastFields >= 300u)
+            {
+                s_lastFields = s.fields;
+                std::fprintf(stderr, "[pcsx2-gs] stereo: fields %llu replayed %llu skipped %llu, draws world %llu hud %llu flat %llu, "
+                             "dropped %llu, copies %llu, replay %.2f ms per replayed field\n",
+                             (unsigned long long)s.fields, (unsigned long long)s.replayed, (unsigned long long)s.skipped,
+                             (unsigned long long)s.draws_world, (unsigned long long)s.draws_hud, (unsigned long long)s.draws_flat,
+                             (unsigned long long)s.tris_dropped, (unsigned long long)s.copies,
+                             s.replayed ? s.replay_ms / (double)s.replayed : 0.0);
+            }
+        }
         GSvsync((regs->csr & 0x2000u) ? 0u : 1u, true);
         WritePresentStats();
     }
@@ -710,7 +732,10 @@ namespace
     {
         const HostFpuMode fpu;
         if (g_open)
+        {
+            pcsx2gs::stereo::Drop();
             GSreset(false);
+        }
     }
 
     void ReadFifo(uint8_t *dst, uint32_t qwc)
@@ -748,6 +773,7 @@ namespace
         const HostFpuMode fpu;
         if (!g_open || !data || !g_gs_renderer)
             return;
+        pcsx2gs::stereo::Drop();
         g_gs_renderer->Reset(true);
         std::memcpy(g_gs_renderer->m_mem.m_vm8, data, std::min<size_t>(size, g_gs_renderer->m_mem.m_vmsize));
     }
@@ -963,6 +989,21 @@ PCSX2GS_EXPORT void pcsx2gs_set_option(const char *key, const char *value)
             pcsx2gs::g_seeThroughFrame.store(pcsx2gs::g_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
         }
         pcsx2gs::g_seeThroughOn.store(on, std::memory_order_relaxed);
+        return;
+    }
+    if (std::strcmp(key, "vr_camera") == 0) // VR stereo: the game camera's world-to-screen matrix, 16 floats
+    {
+        float m[16];
+        const char *at = value;
+        for (int i = 0; i < 16; i++)
+        {
+            char *end = nullptr;
+            m[i] = std::strtof(at, &end);
+            if (end == at || !std::isfinite(m[i]))
+                return;
+            at = end;
+        }
+        pcsx2gs::stereo::SetCamera(m);
         return;
     }
     if (std::strcmp(key, "texture_add") == 0)

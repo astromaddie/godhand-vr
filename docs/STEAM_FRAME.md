@@ -125,6 +125,23 @@ I didn't compare against a PC run this round.
   frame (the replay cases in `tools/fps60` would do it).
 - The rest of the game, saves across a reinstall, and the 60 FPS option.
 
+## VR (stage 2, started 2026-11-26)
+
+The design and its numbers are in `docs/VR_ARCHITECTURE.md`. In short: each field's GIF stream goes through the GS
+twice, once per eye, and every world vertex is re-projected for that eye from its X, Y and Q before the GS sees it.
+`PS2X_VR_STEREO` turns it on (off by default, so `GodHandFrame` and the PC build draw exactly as before).
+
+The VR title is the same package installed as `GodHandFrameVR` (the launcher turns stereo on from the folder's name).
+Its play folder is `~/.local/share/GodHandFrameVR` with a link to the flat title's disc image, not a copy:
+
+```sh
+FRAME_TITLE=GodHandFrameVR FRAME_SESSION=... tools/steam_frame/frame.sh install ~/build/ghr-frame/package/GodHandFrame
+FRAME_TITLE=GodHandFrameVR tools/steam_frame/frame.sh disc-link
+```
+
+The virtual pad didn't reach the game from the new shortcut in my runs (the keyboard did), so check Steam Input's
+setting for that shortcut before trusting `frame.sh pad` there.
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws

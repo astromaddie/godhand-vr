@@ -554,6 +554,24 @@ namespace kamite
             const uint32_t camera = GPR_U32(ctx, 20);
             if (camera >= 0x100000u && camera < PS2_RDRAM_SIZE - 0x1000u)
                 hitbox_overlay::noteScreenMatrix(reinterpret_cast<const float *>(rdram + camera)); // any camera: the last built wins
+            // VR stereo (PS2X_VR_STEREO, docs/VR_ARCHITECTURE.md): the GS re-projects each eye from this camera. The
+            // player camera while it updates, any camera otherwise (the title, cutscenes).
+            static const bool s_vr = []() {
+                const char *v = std::getenv("PS2X_VR_STEREO");
+                return v && *v && std::strcmp(v, "0") != 0;
+            }();
+            if (s_vr && camera >= 0x100000u && camera < PS2_RDRAM_SIZE - 0x1000u &&
+                (camera == g_playerCamera.load(std::memory_order_relaxed) ||
+                 steadyMs() - g_playerCameraMs.load(std::memory_order_relaxed) > 100))
+            {
+                float vm[16];
+                std::memcpy(vm, rdram + camera, sizeof(vm));
+                char text[16 * 18];
+                int at = 0;
+                for (int i = 0; i < 16 && at < static_cast<int>(sizeof(text)) - 18; ++i)
+                    at += std::snprintf(text + at, sizeof(text) - at, "%.9g ", vm[i]);
+                GSPcsx2Backend::SetOption("vr_camera", text);
+            }
             if (camera != g_playerCamera.load(std::memory_order_relaxed))
                 return;
             const auto valid = [](uint32_t p) { return p >= 0x100000u && p < PS2_RDRAM_SIZE - 0x1000u; };
