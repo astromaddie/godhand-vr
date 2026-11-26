@@ -118,6 +118,7 @@ namespace kamite
         uint32_t g_vrSteered = 0;
         float g_vrSteerYaw = 0.0f, g_vrSteerPitch = 0.0f;
         uint32_t g_vrHeld = 0; // another camera updated on the player camera's inputs now (round 9, cameraUpdateSteady)
+        bool g_vrHolding = false; // a game camera is held on the player's view (the see-through oval stays on)
 
         float fovFactor() { return vrFov() > 0.0f ? 1.0f : g_fovPercent.load(std::memory_order_relaxed) / 100.0f; }
         float fightFactor() { return vrFov() > 0.0f ? 1.0f : g_fightPercent.load(std::memory_order_relaxed) / 100.0f; }
@@ -506,7 +507,7 @@ namespace kamite
         void updateKeepWalls()
         {
             const bool want = g_seeThrough.load(std::memory_order_relaxed) &&
-                              steadyMs() - g_playerCameraMs.load(std::memory_order_relaxed) <= 100;
+                              (steadyMs() - g_playerCameraMs.load(std::memory_order_relaxed) <= 100 || g_vrHolding);
             if (g_keepWallsSet && want == g_keepWalls)
                 return;
             g_keepWallsSet = true;
@@ -608,11 +609,14 @@ namespace kamite
                               (camera & PS2_RAM_MASK) == g_vrHeld ? 2 : camera == g_playerCamera.load(std::memory_order_relaxed) ? 1 : 0);
                 GSPcsx2Backend::SetOption("vr_camera", text);
             }
-            if (camera != g_playerCamera.load(std::memory_order_relaxed))
+            // A game camera held on the player's view (round 9) keeps the oval: the walls between that view and Gene
+            // dissolve as in play. Without it a grab behind a wall hid Gene (run b6).
+            const bool held = (camera & PS2_RAM_MASK) == g_vrHeld && g_vrHeld != 0;
+            if (camera != g_playerCamera.load(std::memory_order_relaxed) && !held)
                 return;
             const auto valid = [](uint32_t p) { return p >= 0x100000u && p < PS2_RDRAM_SIZE - 0x1000u; };
             if (!g_seeThrough.load(std::memory_order_relaxed) || !valid(camera) ||
-                steadyMs() - g_playerCameraMs.load(std::memory_order_relaxed) > 100)
+                (!held && steadyMs() - g_playerCameraMs.load(std::memory_order_relaxed) > 100))
             {
                 seeThroughOff();
                 return;
@@ -1104,7 +1108,7 @@ namespace kamite
         // calcViewMatrix (0x138648) reads +0x180, +0x200, +0x210, +0x240; cCamera_update +0x250 and the shake
         // channels +0x254..+0x27C. Everything below +0x180 (and +0x100..+0x17F) is what it writes.
         uint32_t g_vrPlayerRoom = 0xFFFFFFFFu; // the room the player camera last updated in
-        bool g_vrHolding = false;
+        bool g_vrHoldLogged = false;
         float g_vrHoldGene[3] = {};    // Gene where the hold started
         bool vrHoldOn()
         {
@@ -1169,7 +1173,10 @@ namespace kamite
                 {
                     std::memcpy(g_vrHoldGene, gene, sizeof(gene));
                     if (!g_vrHolding)
+                    {
                         std::fprintf(stderr, "[vr] game camera 0x%X: held on the player's view (room %X)\n", camera, currentRoom(rdram));
+                        g_vrHoldLogged = false;
+                    }
                     g_vrHolding = true;
                 }
                 uint8_t saved[0x100];
@@ -1177,14 +1184,31 @@ namespace kamite
                 std::memcpy(rdram + camera + 0x180u, rdram + playerCamera + 0x180u, 0x40u); // base matrix
                 std::memcpy(rdram + camera + 0x200u, rdram + playerCamera + 0x200u, 0x20u); // look point, eye
                 std::memcpy(rdram + camera + 0x240u, rdram + playerCamera + 0x240u, 0x10u); // up
-                const float dx = gene[0] - g_vrHoldGene[0], dz = gene[2] - g_vrHoldGene[2];
-                for (uint32_t at : {0x200u, 0x210u})
+                // Aimed at Gene: the player camera's heading, height over its look point and floor distance (2.5 to 6 m),
+                // round his middle at the height where the hold began, so the move is in front of you and a jump or a
+                // throw doesn't bob the view. The first try kept the player camera's own look point and eye moved with
+                // Gene: in two of four held moves (Stage 1, run b5) the fighters were small or out of frame.
                 {
-                    float v[3];
-                    std::memcpy(v, rdram + camera + at, sizeof(v));
-                    v[0] += dx;
-                    v[2] += dz;
-                    std::memcpy(rdram + camera + at, v, sizeof(v));
+                    float look[3], eye[3];
+                    std::memcpy(look, rdram + camera + 0x200u, sizeof(look));
+                    std::memcpy(eye, rdram + camera + 0x210u, sizeof(eye));
+                    const float hx = eye[0] - look[0], hz = eye[2] - look[2], rise = eye[1] - look[1];
+                    const float flat = std::sqrt(hx * hx + hz * hz);
+                    if (flat > 0.01f && std::isfinite(flat + rise))
+                    {
+                        const float dist = std::fmin(std::fmax(flat, 2.5f), 6.0f);
+                        const float aim[3] = {gene[0], g_vrHoldGene[1] + 0.95f, gene[2]};
+                        const float from[3] = {aim[0] + hx / flat * dist, aim[1] + rise, aim[2] + hz / flat * dist};
+                        if (!g_vrHoldLogged)
+                        {
+                            const float gx = eye[0] - gene[0], gz = eye[2] - gene[2];
+                            std::fprintf(stderr, "[vr] game camera held: the player camera's eye %.2f m from its look point across the floor, %.2f m from Gene; held at %.2f m\n",
+                                         flat, std::sqrt(gx * gx + gz * gz), dist);
+                            g_vrHoldLogged = true;
+                        }
+                        std::memcpy(rdram + camera + 0x200u, aim, sizeof(aim));
+                        std::memcpy(rdram + camera + 0x210u, from, sizeof(from));
+                    }
                 }
                 float fov = vrFov() > 0.0f ? vrFov() : loadFloat(rdram, playerCamera + 0x250u);
                 std::memcpy(rdram + camera + 0x250u, &fov, sizeof(fov));
