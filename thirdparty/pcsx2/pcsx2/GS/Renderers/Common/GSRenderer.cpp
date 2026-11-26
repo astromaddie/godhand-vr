@@ -9,6 +9,7 @@
 #include "GS/GSGL.h"
 #include "GS/GSPerfMon.h"
 #include "GS/GSUtil.h"
+#include "Stereo.h" // pcsx2gs (Kamite): VR stereo (compat/Stereo.cpp)
 #include "GSDumpReplayer.h"
 #include "Host.h"
 #include "PerformanceMetrics.h"
@@ -248,10 +249,15 @@ bool GSRenderer::Merge(int field)
 		g_gs_device->Interlace(fs, field ^ field2, mode, offset);
 	}
 
-	if (GSConfig.ShadeBoost)
+	// pcsx2gs (Kamite): with a headset session the eyes are the GS targets themselves (compat/Stereo.cpp), and this
+	// picture only goes to the flat window nobody sees. Its full-resolution FXAA (and ShadeBoost) cost about 1.2 ms
+	// of GPU a vsync at 4x for nothing in the headset, so they're skipped then.
+	const bool window_only = pcsx2gs::stereo::On() && pcsx2gs::stereo::xr::Active();
+
+	if (GSConfig.ShadeBoost && !window_only)
 		g_gs_device->ShadeBoost();
 
-	if (GSConfig.FXAA)
+	if (GSConfig.FXAA && !window_only)
 		g_gs_device->FXAA();
 
 	// Sharpens biinear at lower resolutions, almost nearest but with more uniform pixels.
