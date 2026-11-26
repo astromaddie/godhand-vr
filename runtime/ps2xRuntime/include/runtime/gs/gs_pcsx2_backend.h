@@ -41,6 +41,9 @@ public:
     // VR (PS2X_VR_STEREO): the head as the headset saw it last, relative to the recentred view: yaw (radians, left
     // positive), pitch (radians, up positive). False without a headset.
     static bool GetVrView(float *values, uint32_t count);
+    // VR: 1 = hold the game (the headset session isn't focused), 0 = run, -1 = no headset. recentre != 0 also asks
+    // the headset for a recentre.
+    static int VrControl(int recentre);
     // Any thread: a new internal resolution multiplier, handed to the DLL on the GS thread at its next present.
     static void SetScale(float scale);
     // Any thread: another graphics API ("vulkan" / "dx11") while running. The main thread makes a new child window (one

@@ -50,11 +50,12 @@ Per-draw rules, decided in `GSState::FlushPrim` before the GS looks at the verti
 | Draw | Rule |
 | --- | --- |
 | Perspective-textured triangles (TME, STQ, Q > 0, not all Q = 1) into a display buffer | Reconstructed in camera space from X, Y, Q and re-projected for the eye: new X, Y, Q, S and T scaled by Q'/Q, Z by Q'/Q (Z = A + B Q with A near 0). Triangles with a vertex behind the eye's near plane or off the GS's 4096 range are dropped |
-| STQ triangles with Q = 1 on every vertex, depth writes off, Z giving 0.2 to 400 m | Billboards (dust, smoke, light streaks, the shadow blobs under the fighters). Their depth comes from Z through a least-squares fit of Z against Q over the field's world draws so far (only vertices in front of the camera: clipped triangles carry negative Q and Z near 2^24), then they're re-projected like the world. Both eyes' passes build the fit from the same original vertices in the same order, so a billboard gets the same depth in both eyes; until a field has 24 world vertices the last field's fit stands in |
+| STQ triangles with Q = 1 on every vertex, depth writes off, Z giving 0.2 to 400 m | Billboards (dust, smoke, light streaks, the shadow blobs under the fighters). Their depth comes from Z through a least-squares fit of Z against Q over the field's world draws so far (only vertices in front of the camera: clipped triangles carry negative Q and Z near 2^24), then they're re-projected like the world. Both eyes' passes build the fit from the same original vertices in the same order, so a billboard gets the same depth in both eyes; until a field has 24 world vertices the last field's fit stands in. Vertices the game's clipper threw away (Z near 0, X and Y around -1800: the blob shadow of a fighter close to the camera) are dropped with their triangles and the rest of the draw stays a billboard. Before, one such vertex sent the whole shadow to the 2D rule, where it stayed at the game's screen spot |
 | STQ triangles with Q = 1 otherwise (the HUD writes depth; the boot logos and the title come before any world) | 2D, below |
 | Anything drawn into a target that isn't a display buffer (shadow maps, the fixed-camera passes, blur buffers) | Unchanged, identical in both eyes |
 | 2D draws sampling a buffer drawn this field or a display buffer (depth of field, bloom, copies) | Unchanged: they work on that eye's own picture |
 | Full-screen 2D draws (fades, clears) | Unchanged, except the clear (black, alpha 0, no blending), which gets alpha 0x80. The game's last pass of a field paints its fog colour (teal in Stage 1) by the frame's alpha; on the PS2 the world covers every pixel, in an eye it doesn't, and those pixels came out teal |
+| The first 2D draw of a field with no world in it, after the field drew a blurred picture into the scene (the pause menu) | Only with `PS2X_VR_PAUSE_WORLD=1`, and it doesn't work yet: each eye's last world picture should go into the scene buffer first, dimmed (`PS2X_VR_PAUSE_DIM`, 0.45), so the menu floats in front of the frozen stereo world. With it on, the pause still showed teal round the menu |
 | Other 2D draws into a display buffer (HUD, text, menus, the title) | On a plane `hud_distance` ahead of the leveled view, `hud_fov` tall (40 degrees), projected per eye. It has its own size, so the wide VR game fov doesn't stretch the HUD |
 
 The camera's intrinsics and orientation come from `km_cam_matrix` once per camera update (`vr_camera` option). The
@@ -124,6 +125,34 @@ exploring and fighting; the error is the eased step of one frame.
   closing stops the thread, waits for the device, and destroys the swapchains, spaces, session and instance before the
   device goes.
 
+## Controls and focus
+
+The game keeps its controller input exactly as flat: SDL3 reads Steam Input's virtual gamepad, which is how the Frame's
+controllers reach it from a Steam launch. There are no OpenXR actions. Suggesting bindings for the Frame profile could
+take the controllers away from Steam Input's pad, and I can't check that without someone holding them.
+
+- Recentre: hold View (Back on Steam Input's pad) for 1 s. The input thread (`ps2_host_input.cpp`, `vrControl`) asks
+  the GS through `pcsx2gs_vr_control(1)` and the eye thread recentres at its next frame, as on a system recentre. The
+  press still reaches the game. No buzz yet.
+- Focus: while the session exists but isn't focused (standby, the SteamVR menu, a Steam launch before the headset is in
+  view) the game is paused with the runtime's own pause (`ps2x::timecontrol`, the vblank held back), and it runs on
+  when focus comes back. A pause someone else set meanwhile is left alone. Forced-render runs never hold. The log says
+  `[vr] headset focused` / `not focused: the game holds`.
+
+## Cutscenes (planned, not built)
+
+The detection is there: GameWork flags5E4 (0x747A84) bit 0x20000000 is EVENT, "a cutscene is running", the flag the
+60 FPS mode already stands down on (`frame_patches.cpp`), and bit 0x00002000 is a movie. The plan:
+
+1. The game side sends `vr_scene cutscene=0|1` with each change of EVENT or MOVIE (a latch with 0.25 s of hysteresis).
+2. In a cutscene field the GS re-projects world draws with the `ipd` rule (the game's own camera and projection, the eye
+   64 mm apart scaled to the screen), then puts the resulting 2D picture on a plane 3 m ahead, 3.6 m wide, like the HUD
+   plane. Each eye sees its own picture on the same screen: a 3D cinema in the projection layer. 2D draws go on the
+   same plane at zero disparity, subtitles below it.
+3. The fade from black on each switch goes on a compositor quad.
+4. GHR.ini `[VR] cutscenes = cinema|immersive` (settings-standard.md), `cinema` by default; `immersive` keeps today's
+   behaviour.
+
 ## Settings (GHR.ini `[VR]`)
 
 Key names from the cross-port standard. The game's ini loader turns each into `PS2X_VR_<KEY>` (the environment wins
@@ -175,6 +204,12 @@ None of them is written to GHR.ini unless the user adds it.
   runtime's own calls might. It doesn't stand in for the compositor's real GPU work or timing, the runtime's waits,
   or the display's deadline (no missed frames), so it's a floor for the worn load, not the same thing.
 - `PS2X_VR_MIRROR=1` presents the flat window while the headset runs (it's off then by default, see above).
+- `PS2X_VR_DRAWLOG` fields also list the transfers (`[vr-xfer]`: direction, source, destination, size) and, for unit-Q
+  draws, the billboard fit and the depth range they'd get.
+- `PS2X_VR_WATCH=<from>-<to>[,...]` (blocks, hex): a field whose first pass draws or transfers into one of the ranges
+  gets its whole draw and transfer log printed (`[vr-watch]`), with the two fields before it, at most
+  `PS2X_VR_WATCH_MAX` fields per range (20). `PS2X_VR_WATCH_TEX=<block>` triggers on a full-frame draw sampling that
+  texture.
 - `PS2X_VR_PTRACE=1` lets a sampler outside the game's container attach (Yama's ptrace scope 1).
 
 ## Measured (2026-11-26, Steam Frame, forced render in standby)
@@ -224,18 +259,24 @@ the time; PCSX2 then waited 5 to 36 ms per 10 s for it and the GS thread's swapc
 
 ## Known defects
 
-- The teal blob under Gene: it's a draw with Q = 1 and depth writes off that samples 0x2600, inside the range of the
-  field's depth target (0x1F00), so it's taken as reading this field's picture and left where the game drew it, with
-  whatever each eye's pass sees there. Making the billboard fit the same in both eyes (and keeping clipped vertices
-  out of it) didn't change that. In open ground it now shows the same in both eyes; with the occlusion dither in front
-  of Gene one eye still shows teal and the other a gold glow. Next: check what the game uploads to 0x2600 and when,
-  against the depth target's Store/Restore.
-- The pause menu's background is the fog teal. A pause field clears the scene buffer to the fog colour (a full-screen
-  fill, alpha 0, no blending), then draws a full-frame picture from 0x3800 (taken as 2D, so it goes on the HUD plane)
-  and the menu over it, and 0x3800 holds teal. Where 0x3800 is written isn't found yet (no draw touches it in the
-  logged fields, so it's probably a transfer). The VR rule should be the frozen, dimmed stereo world behind the panel.
-- Cutscenes use their own cameras, unturned, with the game's fov: they should go to a cinema.
-- No controller actions through OpenXR yet (the game's input is SDL, through Steam Input), so no recentre button.
+- The pause menu: the menu is one full-frame 2D picture (UI textures at 0x3800, not a capture) on the HUD plane, and
+  the rest of each eye shows the fog teal. The game's pause field draws no world: it copies the scene to the display
+  buffer, clears the scene to black, runs a depth-banded blur through 0x2800 (reading the depth buffer at 0x1F00) back
+  into the scene, then draws the menu. My frozen-world paste (`PS2X_VR_PAUSE_WORLD=1`) didn't change the dumps, and I
+  ran out of time before finding out whether it never fired or something paints over it. Next: log when it fires, and
+  run a pause field's draw log in Full mode (I only have one from identity mode, run t3).
+
+- A teal smear just right of the life gauge, in both eyes (wider in the left in some dumps; a gold one in the other eye
+  behind the occlusion dither). It sits at the gauge's height wherever the camera looks, so it belongs to the HUD, not
+  the world (round 3 thought it was the blob shadow under Gene; the shadow was a separate fault and is fixed). It isn't
+  there in identity mode. The HUD draws there include bars drawn with vertex alpha 0 (`80808000`, GS 84..146 x
+  384..412); my guess is they write the frame's alpha, which the fog pass turns teal, and that the HUD plane moves them
+  off the pixels the game paints its bars on afterwards. Next: log the ALPHA, FBA and FBMSK registers for those draws
+  and dump the frame's alpha.
+- The Continue screen after Gene dies: the frozen picture behind it is drawn with unit Q and comes out as a tilted card
+  with teal round it. It needs the same frozen world rule as the pause menu.
+- Cutscenes use their own cameras, unturned, with the game's fov: the cinema above isn't built.
+- No buzz on recentre, and no VR settings page yet.
 - Sprites stay axis-aligned, so HUD sprites won't counter-roll with the head.
 
 ## Feature evidence
@@ -249,3 +290,6 @@ the time; PCSX2 then waited 5 to 36 ms per 10 s for it and the GS thread's swapc
 | OpenXR session, swapchains, eye thread | vr-stereo, 2026-11-26 | forced render: a layer every eye frame on the runtime's Vulkan device | |
 | Head-steered 120 degree camera | vr-stereo, 2026-11-26 | coverage 0 to 1% in the fight with a 30 degree swing | |
 | Full game speed with the headset loop | vr-stereo, 2026-11-26 | 100% in the fight (188 s), 99.9% with 90 Hz paced eyes | |
+| Blob shadows near the camera as billboards | vr-stereo, 2026-11-26 | draw log: the clipped shadow drawn as a billboard; open-ground dumps | |
+| Frozen stereo world behind the pause menu | not working | the pause still teal with it on | |
+| View hold recentre, pause on focus loss | vr-stereo, 2026-11-26 | builds; not exercised unattended (needs a wearer) | |

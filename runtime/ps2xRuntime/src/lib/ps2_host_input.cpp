@@ -3,6 +3,8 @@
 #include "runtime/ps2_save_state.h"
 #include "ps2_host_backend.h"
 #include "ps2_host_gamepads.h"
+#include "runtime/gs/gs_pcsx2_backend.h" // VR: the headset's hold and recentre
+#include "runtime/ps2_time_control.h"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +15,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -2380,9 +2383,65 @@ namespace ps2_host_input
         bool updateKeyCapture(); // the keyboard page's capture: true while it holds player 1's input
     }
 
+    // VR (PS2X_VR_STEREO, GodHandFrameVR): the headset's system layer, from the input thread so it also runs while the
+    // game is held. Holding View (Back on Steam Input's pad) for 1 s recentres; the press still reaches the game as
+    // usual. While the headset session isn't focused (standby, the system menu) the game is paused, and it runs on
+    // again when focus comes back (unless someone else paused it meanwhile).
+    void vrControl()
+    {
+        static const bool vr = []
+        {
+            const char *v = std::getenv("PS2X_VR_STEREO");
+            return v && *v && std::strcmp(v, "0") != 0;
+        }();
+        if (!vr)
+            return;
+        using clock = std::chrono::steady_clock;
+        static clock::time_point last{}, backSince{};
+        static bool backDown = false, fired = false, ourPause = false;
+        static int lastHold = -2;
+        const clock::time_point now = clock::now();
+        if (now - last < std::chrono::milliseconds(50))
+            return;
+        last = now;
+        bool back = false;
+        for (int d = 0; d < ps2_host_gamepads::kMaxDevices && !back; ++d)
+            back = ps2_host_gamepads::connected(d) && ps2_host_gamepads::button(d, ps2_host_gamepads::Back);
+        bool recentre = false;
+        if (!back)
+            backDown = fired = false;
+        else if (!backDown)
+        {
+            backDown = true;
+            backSince = now;
+        }
+        else if (!fired && now - backSince >= std::chrono::seconds(1))
+            recentre = fired = true;
+        const int hold = GSPcsx2Backend::VrControl(recentre ? 1 : 0);
+        if (recentre)
+            std::cerr << "[vr] recentre: View held for 1 s" << std::endl;
+        if (hold != lastHold)
+        {
+            std::cerr << "[vr] headset " << (hold == 1 ? "not focused: the game holds" : hold == 0 ? "focused" : "not in use") << std::endl;
+            lastHold = hold;
+        }
+        if (hold == 1 && !ourPause && !ps2x::timecontrol::paused())
+        {
+            ps2x::timecontrol::setPaused(true);
+            ourPause = true;
+        }
+        else if (hold != 1 && ourPause)
+        {
+            if (ps2x::timecontrol::paused())
+                ps2x::timecontrol::setPaused(false);
+            ourPause = false;
+        }
+    }
+
     void sample()
     {
         ps2_host_gamepads::update();
+        vrControl();
         updateVibration();
         sampleMouse();
         updateAccessKeys(); // sweep CR-9: also runs while minimized (the run loop's minimized branch calls sample())

@@ -76,6 +76,10 @@ namespace pcsx2gs::stereo
 		uint32_t disp_fbw;           // the shown circuit's DISPFB FBW
 	};
 	void PrepareDraw(const DrawCtx& d);
+	// GSState's TRXDIR handler: a transfer starts (dir 0 host to local, 1 local to host, 2 local to local). Diagnostics
+	// only (PS2X_VR_DRAWLOG, PS2X_VR_WATCH).
+	void NoteTransfer(int dir, uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t dbp, uint32_t dbw, uint32_t dpsm,
+		int sx, int sy, int dx, int dy, int w, int h);
 
 	// The eye pictures after a field (GS thread): the eye copies of the target the display shows, or null.
 	GSTexture* EyeTexture(int eye);
@@ -99,6 +103,10 @@ namespace pcsx2gs::stereo
 		void AfterOpen();    // GS thread, after it opened: session, swapchains, the eye thread
 		void Stop();         // GS thread, before the device closes
 		bool Active();       // a session is running
+		// The game should hold (pause): 1 while a session exists but isn't focused (standby, the system menu, before
+		// the headset is in view), 0 when focused, -1 without a session or in a forced (standby) run.
+		int Hold();
+		void RequestRecentre(); // any thread: recentre at the next eye frame (the View hold)
 		// GS thread, at the field's end: each eye's picture (src: the frame's part of it, in texels) into the
 		// swapchains, shown with the poses it was drawn for.
 		void SubmitEyes(GSTexture* const eyes[2], const int src[4], const EyePose used[2]);

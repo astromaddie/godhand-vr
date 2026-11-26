@@ -1151,6 +1151,17 @@ PCSX2GS_EXPORT void pcsx2gs_set_option(const char *key, const char *value)
 // Lines drawn over the image at each present (pcsx2gs_host.h SetOverlay): the port's hitbox overlay. Any thread.
 // VR: where the head looks relative to the game camera's heading (yaw, pitch, radians), for the game to turn its camera
 // there. 0 without a headset (or with stereo off).
+// VR: the headset's state for the game. 1: hold the game (the session isn't focused: standby, the system menu), 0:
+// run, -1: no session (or a forced standby run). With recentre != 0 it also asks for a recentre (the View hold).
+PCSX2GS_EXPORT int pcsx2gs_vr_control(int recentre)
+{
+    if (!pcsx2gs::stereo::On())
+        return -1;
+    if (recentre)
+        pcsx2gs::stereo::xr::RequestRecentre();
+    return pcsx2gs::stereo::xr::Hold();
+}
+
 PCSX2GS_EXPORT int pcsx2gs_vr_view(float *values, uint32_t count)
 {
     float yaw = 0.0f, pitch = 0.0f;

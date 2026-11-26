@@ -212,6 +212,7 @@ namespace pcsx2gs::stereo::xr
 			int fence_next = 0;
 			// recentre
 			bool recentre_pending = true;
+			std::atomic<bool> recentre_request{false}; // Recentre() from another thread (the View hold)
 			double focused_since = -1;
 			// [vr-perf] (eye thread, under perf_mutex)
 			std::mutex perf_mutex;
@@ -883,7 +884,9 @@ namespace pcsx2gs::stereo::xr
 				if (!Ok(Queued([&] { return a.xrBeginFrame(x.session, nullptr); }), "xrBeginFrame"))
 					continue;
 				const double hold_begin = NowS() - b0;
-				// Recentre once the headset is really in view (0.4 s of focus), and on a system recentre.
+				// Recentre once the headset is really in view (0.4 s of focus), on a system recentre, and on the View hold.
+				if (x.recentre_request.exchange(false))
+					x.recentre_pending = true;
 				if (x.recentre_pending && fs.shouldRender && x.focused_since > 0 && NowS() - x.focused_since > 0.4)
 				{
 					x.recentre_pending = false;
@@ -1047,6 +1050,17 @@ namespace pcsx2gs::stereo::xr
 	}
 
 	bool Active() { return x.session && x.running.load(); }
+	int Hold()
+	{
+		if (!x.session || x.force || x.quit.load())
+			return -1;
+		return x.state.load() == XR_SESSION_STATE_FOCUSED ? 0 : 1;
+	}
+	void RequestRecentre()
+	{
+		if (x.session)
+			x.recentre_request = true;
+	}
 }
 
 namespace pcsx2gs::stereo::vk
@@ -1170,6 +1184,8 @@ namespace pcsx2gs::stereo::xr
 	void AfterOpen() {}
 	void Stop() {}
 	bool Active() { return false; }
+	int Hold() { return -1; }
+	void RequestRecentre() {}
 }
 namespace pcsx2gs::stereo::vk
 {
