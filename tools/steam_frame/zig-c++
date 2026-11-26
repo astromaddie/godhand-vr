@@ -1,0 +1,7 @@
+#!/bin/sh
+# C++ compiler of the Steam Frame build (cmake/toolchains/linux-arm64-frame.cmake): zig's clang for AArch64 Linux against
+# glibc 2.31's symbol versions, like tools/linux/zig-cc for x86-64. zig brings its own libc headers; the X11, ALSA,
+# PulseAudio, Wayland and libudev headers SDL3 and GLFW include come from the Steam Runtime sniper ARM64 sysroot
+# (KAMITE_FRAME_SYSROOT), searched after zig's, so glibc's headers stay zig's.
+s="${KAMITE_FRAME_SYSROOT:?KAMITE_FRAME_SYSROOT: the sniper ARM64 sysroot (tools/steam_frame/build.sh sets it)}"
+exec zig c++ -target aarch64-linux-gnu.2.31 -mcpu=cortex_a76 -idirafter "$s/usr/include" -idirafter "$s/usr/include/aarch64-linux-gnu" "$@"

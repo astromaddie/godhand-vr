@@ -63,3 +63,13 @@ nix develop -c bash -c '
   for x in libx11 libxext libxrandr libxinerama libxcursor libxi libxrender libxfixes libxcb; do LD_LIBRARY_PATH+=:$(p $x)/lib; done
   KAMITE_SMOKE_XVFB=1 ctest --test-dir build/linux --output-on-failure'
 ```
+
+## AArch64 (the Steam Frame)
+
+The Frame build (`cmake/toolchains/linux-arm64-frame.cmake`, `docs/STEAM_FRAME.md`) compiles PCSX2's own ARM64 code,
+copied unchanged from the same commit `2954ebe` at the same paths: `pcsx2/GS/GSVector4_arm64.h`,
+`pcsx2/GS/GSVector4i_arm64.h` (the NEON `GSVector`), `pcsx2/GS/Renderers/SW/GSDrawScanlineCodeGenerator.arm64.*`,
+`GSSetupPrimCodeGenerator.arm64.*` (the SW renderer's code generators, which take the place of the xbyak `.all.cpp`
+ones), `pcsx2/arm64/AsmHelpers.*` and `3rdparty/vixl` (the ARM64 assembler they use; BSD-3-Clause, `LICENCE`). The
+x86 headers they pair with (`GSVector4i.h`, `GSVector4.h`, `GSVector.h`) are byte-identical to that commit's, so the
+port's GS changes needed nothing on the ARM64 side. `sse2neon/` (MIT) carries the runtime's own SSE code on AArch64.
