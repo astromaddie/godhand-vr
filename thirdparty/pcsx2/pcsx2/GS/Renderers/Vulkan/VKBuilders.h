@@ -31,6 +31,8 @@ namespace Vulkan
 	public:
 		static constexpr u32 MAX_COLOR_ATTACHMENTS = 1;
 		static constexpr u32 MAX_ATTACHMENTS = MAX_COLOR_ATTACHMENTS + 1;
+		// pcsx2gs (Kamite): plus a fragment density map (VR foveation).
+		static constexpr u32 MAX_ALL_ATTACHMENTS = MAX_ATTACHMENTS + 1;
 
 		void AddColorAttachment(VkImageLayout layout, VkFormat format,
 			VkAttachmentLoadOp load_op, VkAttachmentStoreOp store_op,
@@ -52,6 +54,9 @@ namespace Vulkan
 
 		void AddSubpassFlags(VkSubpassDescriptionFlags subpass_flags);
 
+		// pcsx2gs (Kamite): a fragment density map, after the colour and depth attachments (VR foveation).
+		void AddFragmentDensityMapAttachment();
+
 		void Clear();
 
 		VkRenderPass Create(VkDevice device);
@@ -68,8 +73,9 @@ namespace Vulkan
 		std::array<VkSubpassDependency, MAX_ATTACHMENTS> m_subpass_dependency{};
 		u32 m_num_subpass_dependencies = 0;
 
-		std::array<VkAttachmentDescription, MAX_ATTACHMENTS> m_attachments{};
+		std::array<VkAttachmentDescription, MAX_ALL_ATTACHMENTS> m_attachments{};
 		u32 m_num_attachments = 0;
+		u32 m_fdm_attachment = VK_ATTACHMENT_UNUSED;
 
 		VkSubpassDescriptionFlags m_subpass_flags = 0;
 
@@ -337,7 +343,7 @@ namespace Vulkan
 	{
 		enum : u32
 		{
-			MAX_ATTACHMENTS = 2,
+			MAX_ATTACHMENTS = 3, // pcsx2gs (Kamite): colour, depth and a fragment density map
 		};
 
 	public:

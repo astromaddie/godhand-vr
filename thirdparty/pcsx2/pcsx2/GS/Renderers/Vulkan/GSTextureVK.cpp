@@ -293,7 +293,7 @@ void GSTextureVK::Destroy(bool defer)
 
 	if (IsRenderTargetOrDepthStencil())
 	{
-		for (const auto& [other_tex, fb, feedback_color, feedback_depth] : m_framebuffers)
+		for (const auto& [other_tex, fb, feedback_color, feedback_depth, fdm] : m_framebuffers)
 		{
 			if (other_tex)
 			{
@@ -765,13 +765,15 @@ VkFramebuffer GSTextureVK::GetFramebuffer(bool feedback_loop)
 	return GetLinkedFramebuffer(nullptr, feedback_loop, false);
 }
 
-VkFramebuffer GSTextureVK::GetLinkedFramebuffer(GSTextureVK* depth_texture, bool feedback_loop_color, bool feedback_loop_depth)
+VkFramebuffer GSTextureVK::GetLinkedFramebuffer(GSTextureVK* depth_texture, bool feedback_loop_color, bool feedback_loop_depth,
+	VkImageView fdm)
 {
 	pxAssertRel(!IsTexture(), "Texture is a render target");
 
-	for (const auto& [other_tex, fb, other_feedback_loop_color, other_feedback_loop_depth] : m_framebuffers)
+	for (const auto& [other_tex, fb, other_feedback_loop_color, other_feedback_loop_depth, other_fdm] : m_framebuffers)
 	{
-		if (other_tex == depth_texture && other_feedback_loop_color == feedback_loop_color && other_feedback_loop_depth == feedback_loop_depth)
+		if (other_tex == depth_texture && other_feedback_loop_color == feedback_loop_color && other_feedback_loop_depth == feedback_loop_depth &&
+			other_fdm == fdm)
 			return fb;
 	}
 
@@ -781,7 +783,7 @@ VkFramebuffer GSTextureVK::GetLinkedFramebuffer(GSTextureVK* depth_texture, bool
 		VK_ATTACHMENT_LOAD_OP_LOAD,      VK_ATTACHMENT_STORE_OP_STORE,
 		VK_ATTACHMENT_LOAD_OP_LOAD,      VK_ATTACHMENT_STORE_OP_STORE,
 		VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
-		feedback_loop_color, feedback_loop_depth);
+		feedback_loop_color, feedback_loop_depth, fdm != VK_NULL_HANDLE);
 	if (!rp)
 		return VK_NULL_HANDLE;
 
@@ -789,6 +791,8 @@ VkFramebuffer GSTextureVK::GetLinkedFramebuffer(GSTextureVK* depth_texture, bool
 	fbb.AddAttachment(m_view);
 	if (depth_texture)
 		fbb.AddAttachment(depth_texture->m_view);
+	if (fdm != VK_NULL_HANDLE)
+		fbb.AddAttachment(fdm); // pcsx2gs (Kamite): after the colour and depth, as the render pass has it
 	fbb.SetSize(m_size.x, m_size.y, 1);
 	fbb.SetRenderPass(rp);
 
@@ -796,9 +800,9 @@ VkFramebuffer GSTextureVK::GetLinkedFramebuffer(GSTextureVK* depth_texture, bool
 	if (!fb)
 		return VK_NULL_HANDLE;
 
-	m_framebuffers.emplace_back(depth_texture, fb, feedback_loop_color, feedback_loop_depth);
+	m_framebuffers.emplace_back(depth_texture, fb, feedback_loop_color, feedback_loop_depth, fdm);
 	if (depth_texture)
-		depth_texture->m_framebuffers.emplace_back(this, fb, feedback_loop_color, feedback_loop_depth);
+		depth_texture->m_framebuffers.emplace_back(this, fb, feedback_loop_color, feedback_loop_depth, fdm);
 	return fb;
 }
 

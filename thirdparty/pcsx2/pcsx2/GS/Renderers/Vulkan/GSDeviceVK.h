@@ -53,6 +53,8 @@ public:
 		bool vk_khr_external_memory_win32 : 1;
 		bool vk_khr_external_semaphore_win32 : 1;
 		bool vk_khr_timeline_semaphore : 1;
+		// pcsx2gs (Kamite): VR foveation (stereo on, PS2X_VR_FOVEATION), non-subsampled targets.
+		bool vk_ext_fragment_density_map : 1;
 	};
 
 	// Global state accessors
@@ -95,7 +97,7 @@ public:
 		VkAttachmentStoreOp depth_store_op = VK_ATTACHMENT_STORE_OP_STORE,
 		VkAttachmentLoadOp stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 		VkAttachmentStoreOp stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-		bool color_feedback_loop = false, bool depth_feedback_loop = false);
+		bool color_feedback_loop = false, bool depth_feedback_loop = false, bool fdm = false);
 
 	// Gets a non-clearing version of the specified render pass. Slow, don't call in hot path.
 	VkRenderPass GetRenderPassForRestarting(VkRenderPass pass);
@@ -182,6 +184,7 @@ private:
 			u32 stencil_store_op : 1;
 			u32 color_feedback_loop : 1;
 			u32 depth_feedback_loop : 1;
+			u32 fdm : 1; // pcsx2gs (Kamite): with a fragment density map after the attachments
 		};
 
 		u32 key;
@@ -353,6 +356,7 @@ public:
 				u32 rt : 1;
 				u32 ds : 1;
 				u32 feedback_loop_flags : 3;
+				u32 fdm : 1; // pcsx2gs (Kamite): built for the foveated render passes
 			};
 
 			u32 key;
@@ -475,6 +479,32 @@ private:
 	VkRenderPass m_swap_chain_render_pass = VK_NULL_HANDLE;
 
 	VkRenderPass m_tfx_render_pass[2][2][2][3][2][2][3][3] = {}; // [rt][ds][colclip][date][fbl][dsp][rt_op][ds_op]
+	// pcsx2gs (Kamite): the same with a fragment density map (VR foveation), when it's on.
+	VkRenderPass m_tfx_render_pass_fdm[2][2][2][3][2][2][3][3] = {};
+
+	// pcsx2gs (Kamite): each eye's fragment density map (VR foveation), one per eye and target size. Linear, host-visible
+	// R8G8 images in 32-pixel texels from the target's origin, built from the eye's projection on the CPU. Turnip reads
+	// them on the CPU too (one value per bin, at the bin's middle) when it records the pass, so a rebuild needs no copy.
+	struct FovMap
+	{
+		VkImage image = VK_NULL_HANDLE;
+		VmaAllocation allocation = VK_NULL_HANDLE;
+		VkImageView view = VK_NULL_HANDLE;
+		u8* data = nullptr;
+		VkDeviceSize pitch = 0;
+		u32 fb_w = 0, fb_h = 0, map_w = 0, map_h = 0;
+		int eye = 0;
+		float built[10] = {}; // tangents, projection (frame pixels), scale, level: what it was made for
+		bool ready = false;   // in the density map layout
+	};
+	std::vector<FovMap> m_fov_maps;
+	bool m_fov_enabled = false; // the extension and both features are on (stereo with PS2X_VR_FOVEATION > 0)
+	int m_fov_level = 0;
+	VkImageView m_current_fdm_view = VK_NULL_HANDLE;
+	u64 m_fov_stats[4] = {}; // foveated draws, eye-picture draws left full (not foveatable), other draws, map builds
+	void BuildFovMap(FovMap& m, const float tan[4], const float proj[4], float scale);
+	void DestroyFovMaps();
+	VkImageView FovMapForDraw(const GSHWDrawConfig& config);
 
 	std::array<VkPipeline, NUM_CAS_PIPELINES> m_cas_pipelines = {};
 	VkPipeline m_imgui_pipeline = VK_NULL_HANDLE;
@@ -565,9 +595,10 @@ public:
 	static bool IsSuitableDefaultRenderer();
 
 	__fi VkRenderPass GetTFXRenderPass(bool rt, bool ds, bool colclip, bool stencil,
-		bool rt_feedback, bool depth_feedback, VkAttachmentLoadOp rt_op, VkAttachmentLoadOp ds_op) const
+		bool rt_feedback, bool depth_feedback, VkAttachmentLoadOp rt_op, VkAttachmentLoadOp ds_op, bool fdm = false) const
 	{
-		return m_tfx_render_pass[rt][ds][colclip][stencil][rt_feedback][depth_feedback][rt_op][ds_op];
+		return fdm ? m_tfx_render_pass_fdm[rt][ds][colclip][stencil][rt_feedback][depth_feedback][rt_op][ds_op] :
+		             m_tfx_render_pass[rt][ds][colclip][stencil][rt_feedback][depth_feedback][rt_op][ds_op];
 	}
 	__fi VkSampler GetPointSampler() const { return m_point_sampler; }
 	__fi VkSampler GetLinearSampler() const { return m_linear_sampler; }
@@ -650,7 +681,8 @@ public:
 	void PSSetSampler(GSHWDrawConfig::SamplerSelector sel);
 
 	void OMSetRenderTargets(GSTexture* rt, GSTexture* ds, const GSVector4i& scissor,
-		FeedbackLoopFlag feedback_loop = FeedbackLoopFlag_None, const GSVector2i& viewport_size = {});
+		FeedbackLoopFlag feedback_loop = FeedbackLoopFlag_None, const GSVector2i& viewport_size = {},
+		VkImageView fdm = VK_NULL_HANDLE);
 
 	void SetVSConstantBuffer(const GSHWDrawConfig::VSConstantBuffer& cb);
 	void SetPSConstantBuffer(const GSHWDrawConfig::PSConstantBuffer& cb);

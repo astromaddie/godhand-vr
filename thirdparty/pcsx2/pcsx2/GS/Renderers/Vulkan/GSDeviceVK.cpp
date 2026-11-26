@@ -496,6 +496,9 @@ bool GSDeviceVK::SelectDeviceExtensions(ExtensionList* extension_list, bool enab
 	m_optional_extensions.vk_ext_calibrated_timestamps =
 		SupportsExtension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, false);
 	m_optional_extensions.vk_khr_synchronization2 = SupportsExtension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, false);
+	// pcsx2gs (Kamite): VR foveation, only with stereo on, the headset's device and PS2X_VR_FOVEATION above 0.
+	m_optional_extensions.vk_ext_fragment_density_map = pcsx2gs::stereo::On() && pcsx2gs::stereo::vk::GetHooks() &&
+		pcsx2gs::stereo::Foveation() > 0 && SupportsExtension(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME, false);
 
 	if (m_optional_extensions.vk_swapchain_maintenance1)
 	{
@@ -716,6 +719,19 @@ bool GSDeviceVK::CreateDevice(VkSurfaceKHR surface, bool enable_validation_layer
 		fragment_shader_interlock_ext_feature.fragmentShaderPixelInterlock = VK_TRUE;
 		Vulkan::AddPointerToChain(&device_info, &fragment_shader_interlock_ext_feature);
 	}
+	// pcsx2gs (Kamite): VR foveation: fragment density maps on non-subsampled targets (PCSX2 samples its targets later).
+	VkPhysicalDeviceFragmentDensityMapFeaturesEXT fdm_feature = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT};
+	if (m_optional_extensions.vk_ext_fragment_density_map)
+	{
+		VkPhysicalDeviceFeatures2 query = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fdm_feature};
+		vkGetPhysicalDeviceFeatures2(m_physical_device, &query);
+		fdm_feature.pNext = nullptr;
+		fdm_feature.fragmentDensityMapDynamic = VK_FALSE;
+		m_optional_extensions.vk_ext_fragment_density_map =
+			fdm_feature.fragmentDensityMap == VK_TRUE && fdm_feature.fragmentDensityMapNonSubsampledImages == VK_TRUE;
+		if (m_optional_extensions.vk_ext_fragment_density_map)
+			Vulkan::AddPointerToChain(&device_info, &fdm_feature);
+	}
 	// pcsx2gs (Kamite): timeline semaphores for presenting through DXGI (compat/VKDxgiPresent.h).
 	VkPhysicalDeviceTimelineSemaphoreFeatures timeline_semaphore_feature = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
 	if (m_optional_extensions.vk_khr_timeline_semaphore)
@@ -743,6 +759,31 @@ bool GSDeviceVK::CreateDevice(VkSurfaceKHR surface, bool enable_validation_layer
 
 	// Grab the graphics and present queues.
 	vkGetDeviceQueue(m_device, m_graphics_queue_family_index, 0, &m_graphics_queue);
+
+	// pcsx2gs (Kamite): VR foveation needs 32-pixel density texels and linear R8G8 maps (written on the CPU).
+	m_fov_enabled = false;
+	m_fov_level = 0;
+	if (m_optional_extensions.vk_ext_fragment_density_map)
+	{
+		VkPhysicalDeviceFragmentDensityMapPropertiesEXT fdm_props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT};
+		VkPhysicalDeviceProperties2 props2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &fdm_props};
+		vkGetPhysicalDeviceProperties2(m_physical_device, &props2);
+		VkFormatProperties fp = {};
+		vkGetPhysicalDeviceFormatProperties(m_physical_device, VK_FORMAT_R8G8_UNORM, &fp);
+		const bool texels = fdm_props.minFragmentDensityTexelSize.width <= 32 && fdm_props.minFragmentDensityTexelSize.height <= 32 &&
+		                    fdm_props.maxFragmentDensityTexelSize.width >= 32 && fdm_props.maxFragmentDensityTexelSize.height >= 32;
+		const bool linear = (fp.linearTilingFeatures & VK_FORMAT_FEATURE_FRAGMENT_DENSITY_MAP_BIT_EXT) != 0;
+		// Turnip (Mesa 27.0.0-devel) advertises the bit on no format, yet takes R8G8_UNORM maps (forced linear, read on
+		// the CPU), as Valve's FDM layer uses them. So on Qualcomm's GPUs the missing bit isn't taken as a no.
+		const bool adreno = m_device_properties.vendorID == 0x5143;
+		m_fov_enabled = texels && (linear || adreno);
+		m_fov_level = m_fov_enabled ? pcsx2gs::stereo::Foveation() : 0;
+		std::fprintf(stderr, "[vr-fov] fragment density maps: texels %ux%u to %ux%u, R8G8 format bit linear %d optimal %d, Adreno %d: foveation %s, level %d\n",
+			fdm_props.minFragmentDensityTexelSize.width, fdm_props.minFragmentDensityTexelSize.height,
+			fdm_props.maxFragmentDensityTexelSize.width, fdm_props.maxFragmentDensityTexelSize.height, linear ? 1 : 0,
+			(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_FRAGMENT_DENSITY_MAP_BIT_EXT) ? 1 : 0, adreno ? 1 : 0, m_fov_enabled ? "on" : "off",
+			m_fov_level);
+	}
 	if (surface)
 	{
 		vkGetDeviceQueue(m_device, m_present_queue_family_index, 0, &m_present_queue);
@@ -1094,7 +1135,7 @@ VkRenderPass GSDeviceVK::GetRenderPass(VkFormat color_format, VkFormat depth_for
 	VkAttachmentLoadOp color_load_op,   VkAttachmentStoreOp color_store_op,
 	VkAttachmentLoadOp depth_load_op,   VkAttachmentStoreOp depth_store_op,
 	VkAttachmentLoadOp stencil_load_op, VkAttachmentStoreOp stencil_store_op,
-	bool color_feedback_loop, bool depth_feedback_loop)
+	bool color_feedback_loop, bool depth_feedback_loop, bool fdm)
 {
 	RenderPassCacheKey key = {};
 	key.color_format = color_format;
@@ -1107,6 +1148,7 @@ VkRenderPass GSDeviceVK::GetRenderPass(VkFormat color_format, VkFormat depth_for
 	key.stencil_store_op = stencil_store_op;
 	key.color_feedback_loop = color_feedback_loop;
 	key.depth_feedback_loop = depth_feedback_loop;
+	key.fdm = fdm;
 
 	auto it = m_render_pass_cache.find(key.key);
 	if (it != m_render_pass_cache.end())
@@ -1807,6 +1849,9 @@ VkRenderPass GSDeviceVK::CreateCachedRenderPass(RenderPassCacheKey key)
 			!UseFeedbackLoopLayout(),
 			!m_features.framebuffer_fetch);
 	}
+
+	if (key.fdm)
+		rpb.AddFragmentDensityMapAttachment(); // pcsx2gs (Kamite): VR foveation
 
 	VkRenderPass pass = rpb.Create(m_device);
 
@@ -3762,24 +3807,27 @@ void GSDeviceVK::VSSetIndexBuffer(const void* index, size_t count)
 
 void GSDeviceVK::OMSetRenderTargets(
 	GSTexture* rt, GSTexture* ds, const GSVector4i& scissor, FeedbackLoopFlag feedback_loop,
-	const GSVector2i& viewport_size)
+	const GSVector2i& viewport_size, VkImageView fdm)
 {
 	GSTextureVK* vkRt = static_cast<GSTextureVK*>(rt);
 	GSTextureVK* vkDs = static_cast<GSTextureVK*>(ds);
+	if (!vkRt)
+		fdm = VK_NULL_HANDLE; // pcsx2gs (Kamite): VR foveation, colour targets only
 
 	if (m_current_render_target != vkRt || m_current_depth_target != vkDs ||
 		m_current_framebuffer_feedback_loop != feedback_loop ||
-		m_current_framebuffer == VK_NULL_HANDLE)
+		m_current_framebuffer == VK_NULL_HANDLE || m_current_fdm_view != fdm)
 	{
 		// framebuffer change or feedback loop enabled/disabled
 		EndRenderPass();
+		m_current_fdm_view = fdm;
 
 		if (vkRt)
 		{
 			m_current_framebuffer =
 				vkRt->GetLinkedFramebuffer(vkDs,
 					(feedback_loop & FeedbackLoopFlag_ReadAndWriteRT) != 0,
-					(feedback_loop & (FeedbackLoopFlag_ReadAndWriteDepth | FeedbackLoopFlag_ReadDepth)) != 0);
+					(feedback_loop & (FeedbackLoopFlag_ReadAndWriteDepth | FeedbackLoopFlag_ReadDepth)) != 0, fdm);
 		}
 		else if (vkDs)
 		{
@@ -4207,7 +4255,7 @@ bool GSDeviceVK::CreatePipelineLayouts()
 bool GSDeviceVK::CreateRenderPasses()
 {
 	const auto CreateHelper = [&](VkFormat rt, VkFormat depth, bool feedback_rt, bool feedback_depth,
-		VkAttachmentLoadOp load_rt, VkAttachmentLoadOp load_depth, VkAttachmentLoadOp load_stencil)
+		VkAttachmentLoadOp load_rt, VkAttachmentLoadOp load_depth, VkAttachmentLoadOp load_stencil, bool fdm = false)
 	{
 		return GetRenderPass(
 			rt,
@@ -4219,7 +4267,8 @@ bool GSDeviceVK::CreateRenderPasses()
 			(depth != VK_FORMAT_UNDEFINED) ? load_stencil                 : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 			VK_ATTACHMENT_STORE_OP_DONT_CARE,
 			feedback_rt,
-			feedback_depth
+			feedback_depth,
+			fdm
 		);
 	};
 
@@ -4260,6 +4309,16 @@ bool GSDeviceVK::CreateRenderPasses()
 										static_cast<VkAttachmentLoadOp>(load_rt),
 										static_cast<VkAttachmentLoadOp>(load_depth),
 										static_cast<VkAttachmentLoadOp>(load_stencil));
+									// pcsx2gs (Kamite): VR foveation, colour targets only.
+									if (m_fov_enabled && rt != 0)
+									{
+										VkRenderPass& fdm_rp = m_tfx_render_pass_fdm[rt][ds][colclip][stencil][feedback_rt][feedback_depth][load_rt][load_depth];
+										fdm_rp = CreateHelper(rp_rt_format, rp_depth_format, feedback_rt, feedback_depth,
+											static_cast<VkAttachmentLoadOp>(load_rt), static_cast<VkAttachmentLoadOp>(load_depth),
+											static_cast<VkAttachmentLoadOp>(load_stencil), true);
+										if (!fdm_rp)
+											return false;
+									}
 								}
 							}
 						}
@@ -4950,6 +5009,7 @@ bool GSDeviceVK::DoCAS(
 
 void GSDeviceVK::DestroyResources()
 {
+	DestroyFovMaps(); // pcsx2gs (Kamite): VR foveation
 	if (m_tfx_ubo_descriptor_set != VK_NULL_HANDLE)
 		FreePersistentDescriptorSet(m_tfx_ubo_descriptor_set);
 
@@ -5253,7 +5313,7 @@ VkPipeline GSDeviceVK::BuildTFXPipeline(const PipelineSelector& p, VkShaderModul
 			GetTFXRenderPass(p.rt, p.ds, p.ps.colclip_hw, p.dss.date,
 				p.IsRTFeedbackLoop(), p.IsTestingAndSamplingDepth(),
 				p.rt ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-				p.ds ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE),
+				p.ds ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE, p.fdm && p.rt),
 			0);
 	}
 	gpb.SetPrimitiveTopology(topology_lookup[p.topology]);
@@ -5536,6 +5596,7 @@ void GSDeviceVK::ExecuteCommandBufferAndRestartRenderPass(bool wait_for_completi
 	GSTexture* const current_rt = m_current_render_target;
 	GSTexture* const current_ds = m_current_depth_target;
 	const FeedbackLoopFlag current_feedback_loop = m_current_framebuffer_feedback_loop;
+	const VkImageView current_fdm = m_current_fdm_view; // pcsx2gs (Kamite): VR foveation
 
 	EndRenderPass();
 	ExecuteCommandBuffer(GetWaitType(wait_for_completion, GSConfig.HWSpinCPUForReadbacks));
@@ -5543,7 +5604,7 @@ void GSDeviceVK::ExecuteCommandBufferAndRestartRenderPass(bool wait_for_completi
 	if (render_pass != VK_NULL_HANDLE)
 	{
 		// rebind framebuffer
-		OMSetRenderTargets(current_rt, current_ds, scissor, current_feedback_loop);
+		OMSetRenderTargets(current_rt, current_ds, scissor, current_feedback_loop, {}, current_fdm);
 
 		// restart render pass
 		BeginRenderPass(GetRenderPassForRestarting(render_pass), render_pass_area);
@@ -6307,6 +6368,7 @@ GSTextureVK* GSDeviceVK::SetupPrimitiveTrackingDATE(GSHWDrawConfig& config)
 	// cut down the configuration for the prepass, we don't need blending or any feedback loop
 	PipelineSelector& pipe = m_pipeline_selector;
 	UpdateHWPipelineSelector(config, pipe);
+	pipe.fdm = false; // pcsx2gs (Kamite): VR foveation, decided below
 	pipe.dss.zwe = false;
 	pipe.cms.wrgba = 0;
 	pipe.bs = {};
@@ -6363,6 +6425,227 @@ void GSDeviceVK::ExternalFeedbackBarrier(GSTextureVK* tex)
 	{
 		FeedbackBarrier(tex, nullptr, false);
 	}
+}
+
+// pcsx2gs (Kamite): VR foveation. Each eye's picture is a planar projection over its fov tangents, and the layer shows
+// it over the same tangents, so along x at tangents (tx, ty) it holds (1 + tx^2 + ty^2) / sqrt(1 + ty^2) times the
+// pixels per radian its middle has (y likewise). Level 1 shades a fragment that many pixels wide at most (powers of
+// two, up to 4), so nowhere gets less angular density than the middle. Levels 2 and 3 let it fall below the middle's
+// too, past 30 and 25 degrees off the eye's axis. Turnip takes one map value per bin (at the bin's middle), so each
+// texel holds the finest value within PS2X_VR_FOVEATION_REACH target pixels of it (default: a sixth of the target's
+// height, half a bin at 4x, where Turnip bins a foveated 2048x1792 world pass 4 across and 3 down; more and smaller
+// bins at higher scales, so it errs fine there).
+void GSDeviceVK::BuildFovMap(FovMap& m, const float tan[4], const float proj[4], float scale)
+{
+	const double tl = tan[0], tr = tan[1], tu = tan[2], td = tan[3];
+	const double pcx = proj[0], pcy = proj[1], hw = proj[2], hh = proj[3];
+	// Target pixel to tangent (y up): the frame's x0 = (pcx - hw) * scale is tan left, its y0 is tan up.
+	const double kx = (tr - tl) / (2.0 * hw * scale), ky = (tu - td) / (2.0 * hh * scale);
+	const double x0 = (pcx - hw) * scale, x1 = (pcx + hw) * scale, y0 = (pcy - hh) * scale, y1 = (pcy + hh) * scale;
+	static const double reach_env = []() {
+		const char* v = std::getenv("PS2X_VR_FOVEATION_REACH");
+		return (v && *v) ? std::max(0.0, std::atof(v)) : -1.0;
+	}();
+	const double reach = reach_env >= 0.0 ? reach_env : m.fb_h / 6.0;
+	const int level = m_fov_level;
+	const auto coarse = [&](double X, double Y, double& cx, double& cy) {
+		const double tx = tl + (X - x0) * kx, ty = tu - (Y - y0) * ky;
+		const double q = 1.0 + tx * tx + ty * ty;
+		double g = 1.0;
+		if (level >= 2)
+		{
+			const double deg = std::atan(std::sqrt(tx * tx + ty * ty)) * 57.29577951308232;
+			g = (level == 2) ? 1.0 + std::clamp((deg - 30.0) / 20.0, 0.0, 1.0) : 1.0 + 3.0 * std::clamp((deg - 25.0) / 25.0, 0.0, 1.0);
+		}
+		cx = g * q / std::sqrt(1.0 + ty * ty);
+		cy = g * q / std::sqrt(1.0 + tx * tx);
+	};
+	const auto frag = [](double c) { return c >= 4.0 ? 4 : c >= 2.0 ? 2 : 1; };
+	const auto value = [](int f) { return static_cast<u8>(f == 4 ? 63 : f == 2 ? 127 : 255); }; // Turnip: 1/density, floored
+	double area = 0, shaded = 0;
+	u32 count[3][3] = {};
+	for (u32 j = 0; j < m.map_h; j++)
+	{
+		for (u32 i = 0; i < m.map_w; i++)
+		{
+			// The finest value over the reach round this texel, inside the frame (nothing outside it is seen).
+			const double cxm = (i + 0.5) * 32.0, cym = (j + 0.5) * 32.0;
+			const double ax0 = std::clamp(cxm - reach, x0, x1), ax1 = std::clamp(cxm + reach, x0, x1);
+			const double ay0 = std::clamp(cym - reach, y0, y1), ay1 = std::clamp(cym + reach, y0, y1);
+			double mx = 1e9, my = 1e9;
+			for (int b = 0; b <= 8; b++)
+			{
+				for (int a = 0; a <= 8; a++)
+				{
+					double cx, cy;
+					coarse(ax0 + (ax1 - ax0) * a / 8.0, ay0 + (ay1 - ay0) * b / 8.0, cx, cy);
+					mx = std::min(mx, cx);
+					my = std::min(my, cy);
+				}
+			}
+			// The axis's own closest point, if it falls inside (the coarseness is lowest there).
+			const double axX = x0 - tl / kx, axY = y0 + tu / ky;
+			if (axX >= ax0 && axX <= ax1 && axY >= ay0 && axY <= ay1)
+				mx = my = 1.0;
+			const int fx = frag(mx), fy = frag(my);
+			u8* px = m.data + m.pitch * j + 2 * i;
+			px[0] = value(fx);
+			px[1] = value(fy);
+			// What the picture keeps: texels inside the frame, weighted by their area in it.
+			const double ox = std::max(0.0, std::min(cxm + 16.0, x1) - std::max(cxm - 16.0, x0));
+			const double oy = std::max(0.0, std::min(cym + 16.0, y1) - std::max(cym - 16.0, y0));
+			area += ox * oy;
+			shaded += ox * oy / (fx * fy);
+			count[fx == 4 ? 2 : fx - 1][fy == 4 ? 2 : fy - 1]++;
+		}
+	}
+	for (int k = 0; k < 4; k++)
+		m.built[k] = tan[k];
+	for (int k = 0; k < 4; k++)
+		m.built[4 + k] = proj[k];
+	m.built[8] = scale;
+	m.built[9] = static_cast<float>(level);
+	m_fov_stats[3]++;
+	std::fprintf(stderr,
+		"[vr-fov] %s eye map %ux%u for %ux%u, level %d, reach %.0f px: tangents %.3f %.3f %.3f %.3f, frame %.0f..%.0f x %.0f..%.0f px; "
+		"texels 1x1 %u, 2x1 %u, 1x2 %u, 2x2 %u, 4x2 %u, 2x4 %u, 4x4 %u, other %u; fragments %.1f%% of the picture's pixels\n",
+		m.eye ? "right" : "left", m.map_w, m.map_h, m.fb_w, m.fb_h, level, reach, tl, tr, tu, td, x0, x1, y0, y1, count[0][0],
+		count[1][0], count[0][1], count[1][1], count[2][1], count[1][2], count[2][2],
+		m.map_w * m.map_h - count[0][0] - count[1][0] - count[0][1] - count[1][1] - count[2][1] - count[1][2] - count[2][2],
+		area > 0 ? 100.0 * shaded / area : 0.0);
+}
+
+void GSDeviceVK::DestroyFovMaps()
+{
+	for (FovMap& m : m_fov_maps)
+	{
+		if (m.view != VK_NULL_HANDLE)
+			vkDestroyImageView(m_device, m.view, nullptr);
+		if (m.image != VK_NULL_HANDLE)
+			vmaDestroyImage(m_allocator, m.image, m.allocation);
+	}
+	m_fov_maps.clear();
+	m_current_fdm_view = VK_NULL_HANDLE;
+}
+
+VkImageView GSDeviceVK::FovMapForDraw(const GSHWDrawConfig& config)
+{
+	if (!m_fov_enabled || m_fov_level <= 0 || !config.rt)
+		return VK_NULL_HANDLE;
+	static auto last_log = std::chrono::steady_clock::now();
+	const auto now = std::chrono::steady_clock::now();
+	if (now - last_log > std::chrono::seconds(20))
+	{
+		last_log = now;
+		std::fprintf(stderr, "[vr-fov] draws: foveated %llu, eye picture at full density %llu, others %llu; maps built %llu\n",
+			static_cast<unsigned long long>(m_fov_stats[0]), static_cast<unsigned long long>(m_fov_stats[1]),
+			static_cast<unsigned long long>(m_fov_stats[2]), static_cast<unsigned long long>(m_fov_stats[3]));
+	}
+	if (!pcsx2gs::stereo::FoveateDraw())
+	{
+		m_fov_stats[2]++;
+		return VK_NULL_HANDLE;
+	}
+	const int eye = pcsx2gs::stereo::DrawingEye() & 1;
+	float tan[4], proj[4];
+	const float scale = GSConfig.UpscaleMultiplier;
+	const GSVector2i size = config.rt->GetSize();
+	// Only the world pass: the eye's whole picture at its place, with depth. The full-size post passes (a draw or two
+	// each, no depth) run untiled, and a density map would force them tiled, which cost more than it saved (a load and
+	// store of the whole target each); the smaller blur buffers aren't the picture.
+	if (!config.ds || !pcsx2gs::stereo::FoveaFrame(eye, tan, proj) || !(scale > 0) || size.x + 1 < (proj[0] + proj[2]) * scale ||
+		size.y + 1 < (proj[1] + proj[3]) * scale)
+	{
+		m_fov_stats[1]++;
+		return VK_NULL_HANDLE;
+	}
+	FovMap* map = nullptr;
+	for (FovMap& m : m_fov_maps)
+	{
+		if (m.eye == eye && m.fb_w == static_cast<u32>(size.x) && m.fb_h == static_cast<u32>(size.y))
+			map = &m;
+	}
+	if (!map)
+	{
+		if (m_fov_maps.size() >= 8)
+		{
+			m_fov_stats[1]++;
+			return VK_NULL_HANDLE;
+		}
+		FovMap m;
+		m.eye = eye;
+		m.fb_w = size.x;
+		m.fb_h = size.y;
+		m.map_w = (m.fb_w + 31) / 32; // Turnip: texel size = fb / map rounded up to a power of two, 32 here
+		m.map_h = (m.fb_h + 31) / 32;
+		VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+		ici.imageType = VK_IMAGE_TYPE_2D;
+		ici.format = VK_FORMAT_R8G8_UNORM;
+		ici.extent = {m.map_w, m.map_h, 1};
+		ici.mipLevels = 1;
+		ici.arrayLayers = 1;
+		ici.samples = VK_SAMPLE_COUNT_1_BIT;
+		ici.tiling = VK_IMAGE_TILING_LINEAR;
+		ici.usage = VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT;
+		ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		ici.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+		VmaAllocationCreateInfo aci = {};
+		aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+		aci.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+		VmaAllocationInfo ai = {};
+		VkResult res = vmaCreateImage(m_allocator, &ici, &aci, &m.image, &m.allocation, &ai);
+		if (res != VK_SUCCESS || !ai.pMappedData)
+		{
+			LOG_VULKAN_ERROR(res, "[vr-fov] density map vmaCreateImage failed: ");
+			m_fov_enabled = false;
+			return VK_NULL_HANDLE;
+		}
+		VkImageSubresource sub = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+		VkSubresourceLayout layout = {};
+		vkGetImageSubresourceLayout(m_device, m.image, &sub, &layout);
+		m.data = static_cast<u8*>(ai.pMappedData) + layout.offset;
+		m.pitch = layout.rowPitch;
+		VkImageViewCreateInfo vci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+		vci.image = m.image;
+		vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		vci.format = VK_FORMAT_R8G8_UNORM;
+		vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+		res = vkCreateImageView(m_device, &vci, nullptr, &m.view);
+		if (res != VK_SUCCESS)
+		{
+			LOG_VULKAN_ERROR(res, "[vr-fov] density map vkCreateImageView failed: ");
+			vmaDestroyImage(m_allocator, m.image, m.allocation);
+			m_fov_enabled = false;
+			return VK_NULL_HANDLE;
+		}
+		m_fov_maps.push_back(m);
+		map = &m_fov_maps.back();
+	}
+	bool same = true;
+	for (int k = 0; k < 4; k++)
+		same = same && std::fabs(map->built[k] - tan[k]) < 1e-3f && std::fabs(map->built[4 + k] - proj[k]) < 0.05f;
+	same = same && map->built[8] == scale && map->built[9] == static_cast<float>(m_fov_level);
+	if (!same)
+		BuildFovMap(*map, tan, proj, scale); // Turnip reads the map on the CPU as it records each pass: no copy
+	if (!map->ready)
+	{
+		// Once: into the density map layout, outside any pass (the next OMSetRenderTargets restarts it anyway).
+		EndRenderPass();
+		VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+		b.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+		b.dstAccessMask = VK_ACCESS_FRAGMENT_DENSITY_MAP_READ_BIT_EXT;
+		b.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+		b.newLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+		b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image = map->image;
+		b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+		vkCmdPipelineBarrier(GetCurrentCommandBuffer(), VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_FRAGMENT_DENSITY_PROCESS_BIT_EXT,
+			0, 0, nullptr, 0, nullptr, 1, &b);
+		map->ready = true;
+	}
+	m_fov_stats[0]++;
+	return map->view;
 }
 
 void GSDeviceVK::RenderHW(GSHWDrawConfig& config)
@@ -6442,6 +6725,7 @@ void GSDeviceVK::RenderHW(GSHWDrawConfig& config)
 	// figure out the pipeline
 	PipelineSelector& pipe = m_pipeline_selector;
 	UpdateHWPipelineSelector(config, pipe);
+	pipe.fdm = false; // pcsx2gs (Kamite): VR foveation, decided below
 
 	// now blit the colclip texture back to the original target
 	if (colclip_rt)
@@ -6687,7 +6971,13 @@ void GSDeviceVK::RenderHW(GSHWDrawConfig& config)
 	
 	PSSetROVs(draw_rt_rov, draw_ds_rov, config.ps.HasColorOutput(), config.ps.HasDepthROVWrite());
 
-	OMSetRenderTargets(draw_rt, draw_ds, config.scissor, static_cast<FeedbackLoopFlag>(pipe.feedback_loop_flags), rtsize);
+	// pcsx2gs (Kamite): VR foveation: the eye picture's draws get their eye's density map in the pass and the pipeline.
+	// Not with the colclip, DATE image, RT copy or ROV paths, whose own passes and pipelines don't carry one.
+	const VkImageView fdm = (m_fov_enabled && draw_rt && draw_rt == config.rt && !colclip_rt && !date_image && !draw_rt_clone &&
+	                         !draw_rt_rov && !draw_ds_rov) ? FovMapForDraw(config) : VK_NULL_HANDLE;
+	pipe.fdm = fdm != VK_NULL_HANDLE;
+
+	OMSetRenderTargets(draw_rt, draw_ds, config.scissor, static_cast<FeedbackLoopFlag>(pipe.feedback_loop_flags), rtsize, fdm);
 
 	// Begin render pass if new target or out of the area.
 	if (!InRenderPass())
@@ -6696,7 +6986,7 @@ void GSDeviceVK::RenderHW(GSHWDrawConfig& config)
 		const VkAttachmentLoadOp ds_op = GetLoadOpForTexture(draw_ds);
 		const VkRenderPass rp = GetTFXRenderPass(pipe.rt, pipe.ds, pipe.ps.colclip_hw,
 			config.destination_alpha == GSHWDrawConfig::DestinationAlphaMode::Stencil, pipe.IsRTFeedbackLoop(),
-			pipe.IsTestingAndSamplingDepth(), rt_op, ds_op);
+			pipe.IsTestingAndSamplingDepth(), rt_op, ds_op, pipe.fdm);
 		const bool is_clearing_rt = (rt_op == VK_ATTACHMENT_LOAD_OP_CLEAR || ds_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
 
 		// Only draw to the active area of the colclip hw target. Except when depth is cleared, we need to use the full
