@@ -35,7 +35,9 @@ namespace pcsx2gs::stereo
 	// turn camera.cpp gave it toward the head (radians: yaw about world up as Steer() gives it, pitch up).
 	// player: the player camera (false: another one, which the game only sends while the player camera is idle: the
 	// death camera, the Continue screen; such fields go on the cinema screen like cutscenes).
-	void SetCamera(const float m[16], float steer_yaw = 0.0f, float steer_pitch = 0.0f, bool player = true);
+	// held: another camera of the game's (a grab, a finisher, the roulette) built on the player camera's inputs by
+	// camera.cpp (round 9): drawn as the player's, logged and dumped as a held scene.
+	void SetCamera(const float m[16], float steer_yaw = 0.0f, float steer_pitch = 0.0f, bool player = true, bool held = false);
 	// Any thread: where the head looks relative to the game camera's own heading, for camera.cpp to turn the camera
 	// there (yaw, pitch; radians). False without a headset or a camera.
 	bool Steer(float& yaw, float& pitch);
@@ -49,6 +51,9 @@ namespace pcsx2gs::stereo
 	void SetMenu(bool on);
 	// The eye thread, after a recentre: a menu that's up is placed again at the next field.
 	void NoteRecentred();
+	// The GS thread (Bridge.cpp): the shape the game's picture is shown in, width over height (16:9 with [Video]
+	// AspectRatio 16:9, 4:3 while a 4:3 menu is pillarboxed). The cinema screen follows it (cinema_aspect auto).
+	void SetPictureAspect(float width_over_height);
 	// The cinema screen in the recentred space: distance ahead and width (metres), and its height over its width.
 	struct CinemaScreen
 	{
@@ -139,7 +144,8 @@ namespace pcsx2gs::stereo
 		void Stop();         // GS thread, before the device closes
 		bool Active();       // a session is running
 		// The game should hold (pause): 1 while a session exists but isn't focused (standby, the system menu, before
-		// the headset is in view), 0 when focused, -1 without a session or in a forced (standby) run.
+		// the headset is in view), 0 when focused, -1 without a session or in a forced (standby) run. 2: the session
+		// went focused during a test run (diagnostic settings set): the game quits (main.cpp).
 		int Hold();
 		void RequestRecentre(); // any thread: recentre at the next eye frame (the View hold)
 		// The headset's controllers as one gamepad (OpenXR actions on the Frame profile, synced on the eye thread).

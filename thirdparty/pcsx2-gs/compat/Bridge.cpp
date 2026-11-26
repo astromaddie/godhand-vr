@@ -163,6 +163,13 @@ namespace
     uint32_t g_aspectMode = 0u;      // the last pcsx2gs_set_aspect mode (0 = the game's 4:3, shown in the custom shape)
     bool g_stretch = false;          // the open's stretch (Pcsx2GsOpenParams)
 
+    // VR: the shape the picture is shown in, for the cinema screen (Stereo.cpp Cinema).
+    void PublishPictureAspect()
+    {
+        const float wide = g_aspectMode == 1u ? 16.0f / 9.0f : g_aspectMode == 3u ? 4.0f / 3.0f : g_customAspect > 0.0f ? g_customAspect : 4.0f / 3.0f;
+        pcsx2gs::stereo::SetPictureAspect(wide);
+    }
+
     // pcsx2gs_set_aspect's mode into the presentation's aspect.
     void ApplyAspectMode(uint32_t mode)
     {
@@ -171,6 +178,7 @@ namespace
         EmuConfig.CurrentAspectRatio = mode == 2u ? AspectRatioType::Stretch : mode == 1u ? AspectRatioType::R16_9 : AspectRatioType::R4_3;
         if (mode == 0u && g_customAspect > 0.0f)
             EmuConfig.CurrentAspectRatio = AspectRatioType::RAuto4_3_3_2; // the widescreen shape stays
+        PublishPictureAspect();
     }
 
     // A GRAPHICS option (open and live; claude/graphics-options.md). false: not one of them.
@@ -516,6 +524,7 @@ namespace
         // The presentation reads the current aspect ratio (PCSX2's VMManager copies it from GS.AspectRatio at boot);
         // without it [Video] Stretch=1 still drew 4:3 (PROGRESS §100).
         EmuConfig.CurrentAspectRatio = options.AspectRatio;
+        PublishPictureAspect();
 
         const GSVSyncMode vsync = params->vsync == 1u ? GSVSyncMode::FIFO
                                   : params->vsync == 2u ? GSVSyncMode::Mailbox
@@ -1075,7 +1084,8 @@ PCSX2GS_EXPORT void pcsx2gs_set_option(const char *key, const char *value)
             steer[i] = v;
             at = end;
         }
-        pcsx2gs::stereo::SetCamera(m, steer[0], steer[1], steer[2] != 0.0f);
+        // 2: another camera camera.cpp built on the player camera's inputs (a grab or a finisher held on the player's view)
+        pcsx2gs::stereo::SetCamera(m, steer[0], steer[1], steer[2] != 0.0f, steer[2] == 2.0f);
         return;
     }
     if (std::strcmp(key, "vr_scene") == 0) // VR: "1" while the game plays a cutscene or a movie (camera.cpp)

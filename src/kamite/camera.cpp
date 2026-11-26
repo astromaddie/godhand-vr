@@ -117,6 +117,7 @@ namespace kamite
         // The turn given to the camera being updated now (game thread): cameraMatrixReady sends it with the matrix.
         uint32_t g_vrSteered = 0;
         float g_vrSteerYaw = 0.0f, g_vrSteerPitch = 0.0f;
+        uint32_t g_vrHeld = 0; // another camera updated on the player camera's inputs now (round 9, cameraUpdateSteady)
 
         float fovFactor() { return vrFov() > 0.0f ? 1.0f : g_fovPercent.load(std::memory_order_relaxed) / 100.0f; }
         float fightFactor() { return vrFov() > 0.0f ? 1.0f : g_fightPercent.load(std::memory_order_relaxed) / 100.0f; }
@@ -604,7 +605,7 @@ namespace kamite
                     at += std::snprintf(text + at, sizeof(text) - at, "%.9g ", vm[i]);
                 const bool steered = (camera & PS2_RAM_MASK) == g_vrSteered;
                 std::snprintf(text + at, sizeof(text) - at, "%.9g %.9g %d", steered ? g_vrSteerYaw : 0.0f, steered ? g_vrSteerPitch : 0.0f,
-                              camera == g_playerCamera.load(std::memory_order_relaxed) ? 1 : 0);
+                              (camera & PS2_RAM_MASK) == g_vrHeld ? 2 : camera == g_playerCamera.load(std::memory_order_relaxed) ? 1 : 0);
                 GSPcsx2Backend::SetOption("vr_camera", text);
             }
             if (camera != g_playerCamera.load(std::memory_order_relaxed))
@@ -1091,11 +1092,121 @@ namespace kamite
             return true;
         }
 
+        // VR, round 9 (game_cameras = player, the default): the game's own camera moves during play (grabs, suplexes,
+        // finishers, the roulette, Gene's death) keep the player's view. When another camera than the player's is
+        // updated while a stage plays (no cutscene, movie or title), its update is run on the player camera's inputs:
+        // the base matrix (+0x180), look point (+0x200), eye (+0x210) and up (+0x240) as the player camera last left
+        // them, moved across the floor with Gene since then, the VR fov, no shake, and the head's turn (vrSteerLook).
+        // So the matrix, the frustum and the culling the game builds this frame are the player's view, the move plays
+        // in front of you in the world, and the GS gets it as the player's camera (no cinema). The other camera's own
+        // inputs go back after the update, so its logic carries on as the game's. Before, such cameras went on the
+        // cinema screen (round 6), and before that they were a narrow tilted card of the world.
+        // calcViewMatrix (0x138648) reads +0x180, +0x200, +0x210, +0x240; cCamera_update +0x250 and the shake
+        // channels +0x254..+0x27C. Everything below +0x180 (and +0x100..+0x17F) is what it writes.
+        uint32_t g_vrPlayerRoom = 0xFFFFFFFFu; // the room the player camera last updated in
+        bool g_vrHolding = false;
+        float g_vrHoldGene[3] = {};    // Gene where the hold started
+        bool vrHoldOn()
+        {
+            static const bool on = []() {
+                const char *v = std::getenv("PS2X_VR_GAME_CAMERAS");
+                return !(v && std::strcmp(v, "cinema") == 0);
+            }();
+            return on && vrFull();
+        }
+        uint16_t currentRoom(const uint8_t *rdram)
+        {
+            uint16_t room = 0;
+            std::memcpy(&room, rdram + game::GameWork::address(game::GameWork::kRoom), sizeof(room));
+            return room;
+        }
+        bool genePosition(const uint8_t *rdram, float out[3])
+        {
+            uint32_t player = 0, pos = 0;
+            std::memcpy(&player, rdram + kPlayerPointer, sizeof(player));
+            player &= PS2_RAM_MASK;
+            if (player < 0x100000u || player + 0x300u > PS2_RDRAM_SIZE)
+                return false;
+            std::memcpy(&pos, rdram + player + game::GameObj::kPos, sizeof(pos));
+            pos &= PS2_RAM_MASK;
+            if (pos < 0x100000u || pos + 12u > PS2_RDRAM_SIZE)
+                return false;
+            std::memcpy(out, rdram + pos, 12);
+            return std::isfinite(out[0] + out[1] + out[2]);
+        }
+        // Whether this update of another camera gets the player's view (see above).
+        bool vrHoldWanted(const uint8_t *rdram, uint32_t camera, uint32_t playerCamera)
+        {
+            if (!vrHoldOn() || camera == 0 || camera == playerCamera || playerCamera < 0x100000u ||
+                playerCamera + 0x280u > PS2_RDRAM_SIZE || camera + 0x280u > PS2_RDRAM_SIZE)
+                return false;
+            uint32_t sta = 0;
+            std::memcpy(&sta, rdram + game::GameWork::address(game::GameWork::kFlags5E4), sizeof(sta));
+            if (sta & (game::Sta::kEvent | game::Sta::kMovie | game::Sta::kTitle))
+                return false;
+            const uint16_t room = currentRoom(rdram);
+            // The player camera ran in this room within the last minute (a stage is playing, not the title or a
+            // room the player camera hasn't reached yet).
+            if (room == game::GameWork::kTitleRoom || room != g_vrPlayerRoom ||
+                steadyMs() - g_playerCameraMs.load(std::memory_order_relaxed) > 60000)
+                return false;
+            float gene[3];
+            return genePosition(rdram, gene);
+        }
+
         void cameraUpdateSteady(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t camera = GPR_U32(ctx, 4) & PS2_RAM_MASK;
-            const bool player = camera != 0 && camera == (g_playerCamera.load(std::memory_order_relaxed) & PS2_RAM_MASK) &&
-                                camera + 0x280u <= PS2_RDRAM_SIZE;
+            const uint32_t playerCamera = g_playerCamera.load(std::memory_order_relaxed) & PS2_RAM_MASK;
+            if (camera != 0 && camera == playerCamera)
+                g_vrPlayerRoom = currentRoom(rdram);
+            if (vrHoldWanted(rdram, camera, playerCamera))
+            {
+                float gene[3];
+                genePosition(rdram, gene);
+                const bool fresh = steadyMs() - g_playerCameraMs.load(std::memory_order_relaxed) <= 100;
+                if (!g_vrHolding || fresh)
+                {
+                    std::memcpy(g_vrHoldGene, gene, sizeof(gene));
+                    if (!g_vrHolding)
+                        std::fprintf(stderr, "[vr] game camera 0x%X: held on the player's view (room %X)\n", camera, currentRoom(rdram));
+                    g_vrHolding = true;
+                }
+                uint8_t saved[0x100];
+                std::memcpy(saved, rdram + camera + 0x180u, sizeof(saved));
+                std::memcpy(rdram + camera + 0x180u, rdram + playerCamera + 0x180u, 0x40u); // base matrix
+                std::memcpy(rdram + camera + 0x200u, rdram + playerCamera + 0x200u, 0x20u); // look point, eye
+                std::memcpy(rdram + camera + 0x240u, rdram + playerCamera + 0x240u, 0x10u); // up
+                const float dx = gene[0] - g_vrHoldGene[0], dz = gene[2] - g_vrHoldGene[2];
+                for (uint32_t at : {0x200u, 0x210u})
+                {
+                    float v[3];
+                    std::memcpy(v, rdram + camera + at, sizeof(v));
+                    v[0] += dx;
+                    v[2] += dz;
+                    std::memcpy(rdram + camera + at, v, sizeof(v));
+                }
+                float fov = vrFov() > 0.0f ? vrFov() : loadFloat(rdram, playerCamera + 0x250u);
+                std::memcpy(rdram + camera + 0x250u, &fov, sizeof(fov));
+                for (uint32_t channel : kShakeChannels)
+                    std::memset(rdram + camera + channel, 0, 4);
+                float savedLook[3];
+                const bool steered = vrSteerLook(rdram, camera, savedLook);
+                if (!steered)
+                    g_vrSteered = 0;
+                g_vrHeld = camera;
+                g_cameraUpdate(rdram, ctx, runtime);
+                g_vrHeld = 0;
+                g_vrSteered = 0;
+                std::memcpy(rdram + camera + 0x180u, saved, sizeof(saved));
+                return;
+            }
+            if (g_vrHolding && camera == playerCamera)
+            {
+                g_vrHolding = false;
+                std::fprintf(stderr, "[vr] game camera: the player camera is back\n");
+            }
+            const bool player = camera != 0 && camera == playerCamera && camera + 0x280u <= PS2_RDRAM_SIZE;
             // VR: the gameplay camera only, while its own logic runs (not in cutscenes); no shake (camera_shake off).
             const bool vrPlayer = player && vrFull() && steadyMs() - g_playerCameraMs.load(std::memory_order_relaxed) <= 100;
             float savedLook[3];
