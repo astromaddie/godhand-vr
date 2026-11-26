@@ -44,6 +44,10 @@ public:
     // VR: 1 = hold the game (the headset session isn't focused), 0 = run, -1 = no headset. recentre != 0 also asks
     // the headset for a recentre.
     static int VrControl(int recentre);
+    // VR: the headset's controllers as one gamepad. buttons: bits in ps2_host_gamepads::Button (SDL3) order; axes: six,
+    // in ps2_host_gamepads::Axis order and range. large, small: the game's motors for pad 1 (0..1), for the
+    // controllers' haptics. False (all released) without a headset or while its session isn't focused.
+    static bool VrPad(uint32_t *buttons, float *axes, uint32_t axisCount, float large, float small);
     // Any thread: a new internal resolution multiplier, handed to the DLL on the GS thread at its next present.
     static void SetScale(float scale);
     // Any thread: another graphics API ("vulkan" / "dx11") while running. The main thread makes a new child window (one

@@ -125,20 +125,63 @@ exploring and fighting; the error is the eased step of one frame.
   closing stops the thread, waits for the device, and destroys the swapchains, spaces, session and instance before the
   device goes.
 
-## Controls and focus
+## Controls (2026-11-26, round 8)
 
-The game keeps its controller input exactly as flat: SDL3 reads Steam Input's virtual gamepad, which is how the Frame's
-controllers reach it from a Steam launch. There are no OpenXR actions. Suggesting bindings for the Frame profile could
-take the controllers away from Steam Input's pad, and I can't check that without someone holding them.
+While the headset session runs, SteamVR owns the Frame's controllers and the game only saw them through Steam Input's
+virtual pad, which needed a per-shortcut Steam setting. Now they come in through OpenXR and act as one ordinary
+gamepad, in GHR's own default pad layout (the Xbox layout it uses on PC and the Steam Deck), so the prompts and the PC
+layout agree. Nothing differs from GHR's PC layout.
 
-- Recentre: hold View (Back on Steam Input's pad) for 1 s. The input thread (`ps2_host_input.cpp`, `vrControl`) asks
-  the GS through `pcsx2gs_vr_control(1)` and the eye thread recentres at its next frame, as on a system recentre. The
-  press still reaches the game. The pad that held it buzzes (0.6 for 80 ms, settings-standard.md's `system`) through
-  SDL's rumble, over the game's own rumble while it lasts.
-- Focus: while the session exists but isn't focused (standby, the SteamVR menu, a Steam launch before the headset is in
-  view) the game is paused with the runtime's own pause (`ps2x::timecontrol`, the vblank held back), and it runs on
-  when focus comes back. A pause someone else set meanwhile is left alone. Forced-render runs never hold. The log says
-  `[vr] headset focused` / `not focused: the game holds`.
+| Frame controller | Xbox name in GHR | PS2 |
+| --- | --- | --- |
+| Left stick, its click | Left stick, LS | Left stick, L3 |
+| Right stick, its click | Right stick, RS | Right stick, R3 |
+| D-pad (left controller) | D-pad | D-pad |
+| A (right) | A | Cross |
+| B (right) | B | Circle |
+| X (right) | X | Square |
+| Y (right) | Y | Triangle |
+| Left bumper | LB | L1 |
+| Right bumper | RB | R1 |
+| Left trigger | LT | L2 |
+| Right trigger | RT | R2 |
+| View (left) | Back | Select. Held 1 s: recentre |
+| Menu (right) | Start | Start |
+| Grips | | Not bound for now |
+
+- Actions (`StereoXR.cpp`): one action set, 15 actions. Paired controls (sticks, stick clicks, bumpers, triggers, the
+  haptics) are one action with a subaction path per hand. They're suggested for
+  `/interaction_profiles/valve/frame_controller_valve` (`XR_VALVE_frame_controller_interaction`, enabled when the
+  runtime offers it) and attached once, after the session is made. If the runtime refuses the 20 suggestions it gets
+  them again without the stick clicks. `tools/steam_frame/check_xr_bindings.py` checks every path against the Frame
+  profile's components, the one-hand buttons' hands and that action and localized names are unique. The log has the
+  suggest result, `controller actions attached`, and the active interaction profile 2 s after attaching and on every
+  change.
+- The eye thread syncs the actions after each `xrWaitFrame` and writes a snapshot (buttons in SDL3's order, six axes)
+  under a mutex. The input thread takes it once a sample (`vrPad` in `ps2_host_input.cpp`, through `pcsx2gs_vr_pad`)
+  and `ps2_host_gamepads` merges it into SDL-0: buttons OR-ed with whatever SDL has there (Steam Input's pad shows up as
+  `Steam Frame Controllers`), each axis whichever is further from rest. So the default bindings, the menus, the button
+  prompts and the View hold read it like any pad, and the keyboard and other pads keep working. With no SDL pad in
+  slot 0 the prompts use Steam's art, as the flat build does on the Frame.
+- Focus: while the session isn't focused (and isn't a forced run) the snapshot reads released. When input goes live
+  again, a control only acts once it's been seen released (sticks under 0.3, triggers under 0.15), so a button held
+  through the system menu doesn't press and a pushed stick doesn't walk.
+- Haptics: the game's motors for pad 1 go back with each sample and play on the controllers, large on the left, small on
+  the right, refreshed every 50 ms with 150 ms pulses so they stop by themselves. The recentre buzz goes the same way.
+- Recentre: hold View for 1 s. The input thread (`vrControl`) asks the GS through `pcsx2gs_vr_control(1)` and the eye
+  thread recentres at its next frame, as on a system recentre. The press still reaches the game as Select. That hold
+  doesn't quick-save when it's let go: GHR's Select save/load command (tap Select to save a state, Select + Start to
+  load one) would otherwise save on every recentre. A tap still saves. The pad that held it buzzes (0.6 for 80 ms,
+  settings-standard.md's `system`), over the game's own rumble while it lasts.
+- Flat (`GodHandFrame`) and the x86-64 builds don't change: `vrPad` only runs with `PS2X_VR_STEREO`, and the GS only
+  reports a live pad while a session runs.
+
+## Focus
+
+While the session exists but isn't focused (standby, the SteamVR menu, a Steam launch before the headset is in view)
+the game is paused with the runtime's own pause (`ps2x::timecontrol`, the vblank held back), and it runs on when focus
+comes back. A pause someone else set meanwhile is left alone. Forced-render runs never hold. The log says
+`[vr] headset focused` / `not focused: the game holds`.
 
 ## Cutscenes and camera cuts: the cinema (rounds 5 and 6)
 
@@ -237,6 +280,12 @@ None of them is written to GHR.ini unless the user adds it.
   runtime's own calls might. It doesn't stand in for the compositor's real GPU work or timing, the runtime's waits,
   or the display's deadline (no missed frames), so it's a floor for the worn load, not the same thing.
 - `PS2X_VR_MIRROR=1` presents the flat window while the headset runs (it's off then by default, see above).
+- `PS2X_VR_PAD_SCRIPT=<file>`: scripted controller action values for unattended runs. When the file appears the eye
+  thread reads it, deletes it and plays it through the same snapshot, gate and merge as real presses. Tokens are
+  `<controls>:<ms>`, controls joined by `+`: `a b x y lb rb lt rt ls rs view menu up down left right`, and `lx= ly= rx=
+  ry=` with a value (OpenXR's sign, y up positive); `wait:<ms>` holds nothing. The eye thread checks for it every
+  0.25 s and runs at the display's rate, so steps shorter than a frame (100 ms in standby) can be missed. `[vr-pad]` in
+  the log gives every change of the snapshot while a script is set, and the first 60 otherwise (a wear test's presses).
 - `PS2X_VR_DRAWLOG` fields also list the transfers (`[vr-xfer]`: direction, source, destination, size) and, for unit-Q
   draws, the billboard fit and the depth range they'd get.
 - `PS2X_VR_WATCH=<from>-<to>[,...]` (blocks, hex): a field whose first pass draws or transfers into one of the ranges
@@ -353,3 +402,4 @@ fence 2.8 to 3.8 ms. PCSX2's GPU 6.2 to 9.6 ms a present. Skipped fields 0. Per 
 | Stage 1 screens: level-up, map, shop, buy pages, Elvis, Stage 1 clear, save | vr-stereo, 2026-11-26 | both-eye dumps (round 7) | |
 | Text on narrow pages on the HUD plane | vr-stereo, 2026-11-26 | map screen after a room change, before and after (round 7) | |
 | View hold recentre and buzz, pause on focus loss | vr-stereo, 2026-11-26 | builds; not exercised unattended (needs a wearer) | |
+| The Frame's controllers as the first gamepad (OpenXR) | vr-pad, 2026-11-26 | the Frame profile took all 20 suggestions and was active on both hands; presses (scripted and from the controllers, mixed) went through the snapshot from the title into Stage 1's fight; the View hold recentred without a quick save | |

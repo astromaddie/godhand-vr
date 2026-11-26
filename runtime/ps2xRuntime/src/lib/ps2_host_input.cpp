@@ -581,6 +581,7 @@ namespace ps2_host_input
             bool startUsed = false; // SaveLoad: Start went down during the hold (that hold loaded)
         };
         std::array<ExtraHold, extra::Count> g_extraHold{}; // window thread
+        bool g_vrRecentred = false; // window thread: this Select hold recentred the headset (vrControl), so it saves nothing
         bool g_extraStartWas = false;              // window thread: the controller's Start at the last sample
         bool g_hideStart = false;                  // window thread: the Start of a SaveLoad chord, hidden until released
         std::atomic<bool> g_extraHeld{false};      // extra::setHeld: the commands are held (pause menu, title)
@@ -1094,10 +1095,13 @@ namespace ps2_host_input
                 }
                 if (!down && hold.down)
                 {
-                    if (command == extra::Command::SaveLoad && !hold.startUsed && !held)
+                    const bool recentred = b == extra::Select && g_vrRecentred;
+                    if (command == extra::Command::SaveLoad && !hold.startUsed && !held && !recentred)
                         g_extraFired.push_back(extra::Command::QuickSave);
                     hold = ExtraHold{};
                 }
+                if (b == extra::Select && !down)
+                    g_vrRecentred = false;
             }
         }
 
@@ -2402,6 +2406,25 @@ namespace ps2_host_input
             g_vrBuzzDevice = -1; // the game's own rumble again from the next sample
     }
 
+    // VR: the headset's controllers (OpenXR actions on the GS's eye thread, GSPcsx2Backend::VrPad) as SDL-0, merged with
+    // whatever SDL has there, so the default bindings, the menus, the prompts and the View hold read them as a pad. The
+    // game's motors for pad 1 go back with each call and play on the controllers.
+    void vrPad()
+    {
+        static const bool vr = []
+        {
+            const char *v = std::getenv("PS2X_VR_STEREO");
+            return v && *v && std::strcmp(v, "0") != 0;
+        }();
+        if (!vr)
+            return;
+        ps2_host_gamepads::VirtualPad pad;
+        float large = 0.0f, small = 0.0f;
+        ps2_host_gamepads::virtualRumble(large, small);
+        pad.live = GSPcsx2Backend::VrPad(&pad.buttons, pad.axes, ps2_host_gamepads::AxisCount, large, small);
+        ps2_host_gamepads::setVirtualPad(pad);
+    }
+
     void vrControl()
     {
         static const bool vr = []
@@ -2437,7 +2460,8 @@ namespace ps2_host_input
         const int hold = GSPcsx2Backend::VrControl(recentre ? 1 : 0);
         if (recentre)
         {
-            std::cerr << "[vr] recentre: View held for 1 s" << std::endl;
+            std::cerr << "[vr] recentre: View held for 1 s (its release won't quick-save)" << std::endl;
+            g_vrRecentred = true;
             g_vrBuzzDevice = backDevice;
             g_vrBuzzUntil = now + std::chrono::milliseconds(80);
         }
@@ -2462,6 +2486,7 @@ namespace ps2_host_input
     void sample()
     {
         ps2_host_gamepads::update();
+        vrPad();
         vrControl();
         updateVibration();
         vrBuzz();

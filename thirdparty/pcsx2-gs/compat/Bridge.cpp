@@ -1186,6 +1186,22 @@ PCSX2GS_EXPORT void pcsx2gs_set_option(const char *key, const char *value)
 // there. 0 without a headset (or with stereo off).
 // VR: the headset's state for the game. 1: hold the game (the session isn't focused: standby, the system menu), 0:
 // run, -1: no session (or a forced standby run). With recentre != 0 it also asks for a recentre (the View hold).
+// VR: the headset's controllers as one gamepad (Stereo.h xr::Pad): buttons as bits in SDL3's gamepad button order, six
+// axes (LeftX, LeftY, RightX, RightY: -1..1, down and right positive; LeftTrigger, RightTrigger: 0..1). large and small
+// are the game's motors for pad 1 (0..1), played on the controllers. 1 while the controllers are live (focused, actions
+// attached), 0 otherwise (everything released).
+PCSX2GS_EXPORT int pcsx2gs_vr_pad(uint32_t *buttons, float *axes, uint32_t axisCount, float large, float small)
+{
+    if (!buttons || !axes || axisCount < 6 || !pcsx2gs::stereo::On())
+        return 0;
+    pcsx2gs::stereo::xr::Pad pad;
+    pcsx2gs::stereo::xr::TakePad(pad, large, small);
+    *buttons = pad.live ? pad.buttons : 0u;
+    for (uint32_t i = 0; i < 6; i++)
+        axes[i] = pad.live ? pad.axes[i] : 0.0f;
+    return pad.live ? 1 : 0;
+}
+
 PCSX2GS_EXPORT int pcsx2gs_vr_control(int recentre)
 {
     if (!pcsx2gs::stereo::On())

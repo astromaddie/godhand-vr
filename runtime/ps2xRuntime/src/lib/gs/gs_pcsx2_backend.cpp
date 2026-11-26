@@ -71,6 +71,7 @@ namespace
     int(__cdecl *g_setApi)(const char *, void *, uint32_t, uint32_t) = nullptr; // pcsx2gs_set_api, when the DLL has it
     int(__cdecl *g_vrView)(float *, uint32_t) = nullptr; // pcsx2gs_vr_view (VR builds of the DLL)
     int(__cdecl *g_vrControl)(int) = nullptr;            // pcsx2gs_vr_control (VR builds of the DLL)
+    int(__cdecl *g_vrPad)(uint32_t *, float *, uint32_t, float, float) = nullptr; // pcsx2gs_vr_pad (VR builds of the DLL)
     const std::chrono::steady_clock::time_point g_processStart = std::chrono::steady_clock::now();
     NativeWindow g_parent = nullptr;
     NativeWindow g_child = nullptr;
@@ -544,6 +545,7 @@ bool GSPcsx2Backend::Requested()
         g_setApi = reinterpret_cast<int(__cdecl *)(const char *, void *, uint32_t, uint32_t)>(GetProcAddress(module, "pcsx2gs_set_api"));
         g_vrView = reinterpret_cast<int(__cdecl *)(float *, uint32_t)>(GetProcAddress(module, "pcsx2gs_vr_view"));
         g_vrControl = reinterpret_cast<int(__cdecl *)(int)>(GetProcAddress(module, "pcsx2gs_vr_control"));
+        g_vrPad = reinterpret_cast<int(__cdecl *)(uint32_t *, float *, uint32_t, float, float)>(GetProcAddress(module, "pcsx2gs_vr_pad"));
         if (!g_api)
         {
             std::fprintf(stderr, "[gs] pcsx2gs.dll has no matching pcsx2gs_get_api (version %u); using the built-in GS\n",
@@ -842,6 +844,11 @@ bool GSPcsx2Backend::GetVrView(float *values, uint32_t count)
 int GSPcsx2Backend::VrControl(int recentre)
 {
     return g_vrControl ? g_vrControl(recentre) : -1;
+}
+
+bool GSPcsx2Backend::VrPad(uint32_t *buttons, float *axes, uint32_t axisCount, float large, float small)
+{
+    return g_vrPad && g_vrPad(buttons, axes, axisCount, large, small) != 0;
 }
 
 void GSPcsx2Backend::SetScale(float scale)
@@ -1265,6 +1272,7 @@ void GSPcsx2Backend::SetMenu(void *, void *) {}
 bool GSPcsx2Backend::SetOption(const char *, const char *) { return false; }
 bool GSPcsx2Backend::GetVrView(float *, uint32_t) { return false; }
 int GSPcsx2Backend::VrControl(int) { return -1; }
+bool GSPcsx2Backend::VrPad(uint32_t *, float *, uint32_t, float, float) { return false; }
 void GSPcsx2Backend::SetScale(float) {}
 bool GSPcsx2Backend::SetGraphicsApi(const char *) { return false; }
 bool GSPcsx2Backend::GraphicsApiBusy() { return false; }

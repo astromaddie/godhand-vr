@@ -4,6 +4,7 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -59,6 +60,8 @@ namespace ps2_host_gamepads
         };
 
         std::array<Device, kMaxDevices> g_devices;
+        VirtualPad g_virtual;           // merged into device 0 while live (window thread)
+        float g_rumble0[2] = {};        // device 0's motors as setRumble got them
         bool g_sdl = false; // SDL is open and owns the devices; false = GLFW's gamepads
 
         // GLFW's names come from SDL_GameControllerDB ("PS4 Controller", "PS5 Controller", "Xbox Controller",
@@ -288,6 +291,8 @@ namespace ps2_host_gamepads
     {
         if (device < 0 || device >= kMaxDevices)
             return false;
+        if (device == 0 && g_virtual.live)
+            return true;
 #if defined(PS2X_HAS_SDL3)
         if (g_sdl)
             return g_devices[static_cast<size_t>(device)].gamepad != nullptr;
@@ -299,6 +304,8 @@ namespace ps2_host_gamepads
     {
         if (device < 0 || device >= kMaxDevices || button < 0 || button >= ButtonCount)
             return false;
+        if (device == 0 && g_virtual.live && (g_virtual.buttons & (1u << button)) != 0u)
+            return true;
 #if defined(PS2X_HAS_SDL3)
         if (g_sdl)
         {
@@ -315,6 +322,9 @@ namespace ps2_host_gamepads
     {
         if (device < 0 || device >= kMaxDevices || button < 0 || button >= ButtonCount)
             return false;
+        // The headset's controllers: the standard buttons, no Guide (System is the runtime's), no paddles or touchpad.
+        if (device == 0 && g_virtual.live && button <= DPadRight && button != Guide)
+            return true;
 #if defined(PS2X_HAS_SDL3)
         if (g_sdl)
         {
@@ -325,10 +335,23 @@ namespace ps2_host_gamepads
         return kGlfwButtons[static_cast<size_t>(button)] >= 0 && glfwJoystickIsGamepad(device) != 0;
     }
 
+    static float sdlAxis(int device, Axis axis);
+
     float axis(int device, Axis axis)
     {
         if (device < 0 || device >= kMaxDevices || axis < 0 || axis >= AxisCount)
             return 0.0f;
+        if (device == 0 && g_virtual.live)
+        {
+            const float own = sdlAxis(device, axis);
+            const float merged = g_virtual.axes[axis];
+            return std::fabs(merged) > std::fabs(own) ? merged : own;
+        }
+        return sdlAxis(device, axis);
+    }
+
+    static float sdlAxis(int device, Axis axis)
+    {
         const bool trigger = axis == LeftTrigger || axis == RightTrigger;
 #if defined(PS2X_HAS_SDL3)
         if (g_sdl)
@@ -354,6 +377,25 @@ namespace ps2_host_gamepads
         auto motor = [](float value)
         { return static_cast<uint16_t>(std::clamp(value, 0.0f, 1.0f) * 65535.0f + 0.5f); };
         g_devices[static_cast<size_t>(device)].wanted = {motor(large), motor(small)};
+        if (device == 0)
+        {
+            g_rumble0[0] = std::clamp(large, 0.0f, 1.0f);
+            g_rumble0[1] = std::clamp(small, 0.0f, 1.0f);
+        }
+    }
+
+    void setVirtualPad(const VirtualPad &pad)
+    {
+        if (pad.live != g_virtual.live)
+            std::cerr << "[input] SDL-0: " << (pad.live ? "the headset's controllers (OpenXR) merged in" : "the headset's controllers gone")
+                      << std::endl;
+        g_virtual = pad;
+    }
+
+    void virtualRumble(float &large, float &small)
+    {
+        large = g_rumble0[0];
+        small = g_rumble0[1];
     }
 
     std::vector<DeviceInfo> devices()
@@ -361,7 +403,7 @@ namespace ps2_host_gamepads
         std::vector<DeviceInfo> list;
         for (int i = 0; i < kMaxDevices; ++i)
             if (connected(i))
-                list.push_back({i, g_devices[static_cast<size_t>(i)].name});
+                list.push_back({i, i == 0 && g_virtual.live && g_devices[0].name.empty() ? "Headset controllers" : g_devices[static_cast<size_t>(i)].name});
         return list;
     }
 
@@ -370,6 +412,10 @@ namespace ps2_host_gamepads
         // Cleared when the controller goes (SDL at once, GLFW within the 1-s name scan): no extra poll per call.
         if (device < 0 || device >= kMaxDevices)
             return Style::Unknown;
+        // The Frame's controllers with nothing from SDL in slot 0: Valve's hardware, Steam's art (as Steam Input's pad
+        // gets on the Frame, where Steam sets SteamDeck=1).
+        if (device == 0 && g_virtual.live && g_devices[0].name.empty())
+            return Style::Steam;
         return g_devices[static_cast<size_t>(device)].style;
     }
 }
