@@ -39,6 +39,7 @@
 #include "kamite/log.h"
 #include "kamite/game_layout.h"
 #include "kamite/function_hooks.h"
+#include "kamite/frame_patches.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h" // GPR_U32
 #include "runtime/gs/gs_pcsx2_backend.h"
@@ -1360,6 +1361,10 @@ namespace kamite
             std::fprintf(stderr, "\n");
         }
 
+        // An ease step per camera update given for 30 updates a second: at 60 FPS the camera updates twice as often,
+        // so the step is the one that gives the same ease over two updates.
+        float holdEase(float k30) { return fps60() ? 1.0f - std::sqrt(1.0f - k30) : k30; }
+
         // The held view's state: set on the hold's first update, eased after it.
         struct HoldView
         {
@@ -1448,11 +1453,11 @@ namespace kamite
                 std::memcpy(g_hv.centre, mid, sizeof(mid));
             else
                 for (int i = 0; i < 3; ++i)
-                    g_hv.centre[i] += (mid[i] - g_hv.centre[i]) * 0.15f;
+                    g_hv.centre[i] += (mid[i] - g_hv.centre[i]) * holdEase(0.15f);
             float at[3], clear;
             holdClear(rdram, g_hv.centre, fit, at, &clear);
             // In at once when a wall comes nearer (the eye never sits behind it), back out gently.
-            g_hv.dist = !g_hv.set || clear < g_hv.dist ? clear : g_hv.dist + (clear - g_hv.dist) * 0.1f;
+            g_hv.dist = !g_hv.set || clear < g_hv.dist ? clear : g_hv.dist + (clear - g_hv.dist) * holdEase(0.1f);
             for (int i = 0; i < 3; ++i)
                 eye[i] = g_hv.centre[i] + (at[i] - g_hv.centre[i]) * (clear > 1e-3f ? g_hv.dist / clear : 1.0f);
             std::memcpy(look, g_hv.centre, sizeof(g_hv.centre));
@@ -1464,6 +1469,36 @@ namespace kamite
             return true;
         }
 
+        // A held camera's own values (0x180..0x27F) while the held inputs stay in it after its update. Round 10's
+        // suplexes lost the fighters by the hold's 40th field while the world stayed framed: the hold put the camera's
+        // own eye, look, up and fov back right after the update, so anything reading them later in the frame got the
+        // game's own shot, not the matrix the GS was given. PS2X_VR_HOLD_KEEP=0 restores at once as before.
+        struct HoldKeep
+        {
+            uint32_t camera = 0;
+            uint8_t own[0x100];  // the camera's values before the held update
+            uint8_t left[0x100]; // what the held update left there
+        } g_holdKeep;
+
+        bool vrHoldKeep()
+        {
+            static const bool on = [] { const char *v = std::getenv("PS2X_VR_HOLD_KEEP"); return !(v && *v && std::strcmp(v, "0") == 0); }();
+            return on;
+        }
+
+        // Before any camera update: the held camera's own values back, 16 bytes at a time, where nothing else wrote
+        // since (the game's camera logic may have put new ones there meanwhile, and those stay).
+        void holdKeepRestore(uint8_t *rdram)
+        {
+            if (g_holdKeep.camera == 0)
+                return;
+            uint8_t *at = rdram + g_holdKeep.camera + 0x180u;
+            for (uint32_t i = 0; i < sizeof(g_holdKeep.own); i += 16u)
+                if (std::memcmp(at + i, g_holdKeep.left + i, 16u) == 0)
+                    std::memcpy(at + i, g_holdKeep.own + i, 16u);
+            g_holdKeep.camera = 0;
+        }
+
         void cameraUpdateSteady(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t camera = GPR_U32(ctx, 4) & PS2_RAM_MASK;
@@ -1472,6 +1507,7 @@ namespace kamite
                 g_vrPlayerRoom = currentRoom(rdram);
             if (g_vrHolding && vrHoldTraceOn() && camera != 0)
                 std::fprintf(stderr, "[vr-hold] update %X (player %X) at %lld\n", camera, playerCamera, static_cast<long long>(steadyMs() % 100000));
+            holdKeepRestore(rdram);
             if (vrHoldWanted(rdram, camera, playerCamera))
             {
                 float gene[3];
@@ -1553,7 +1589,16 @@ namespace kamite
                                  loadFloat(rdram, camera + 0x1BCu), loadFloat(rdram, camera + 0x194u));
                 }
                 g_vrSteered = 0;
-                std::memcpy(rdram + camera + 0x180u, saved, sizeof(saved));
+                if (vrHoldKeep())
+                {
+                    // Round 11: the held inputs stay until this camera's next update (holdKeepRestore), so whatever
+                    // reads the camera after its update this frame (the fighters' draw) sees the held view too.
+                    g_holdKeep.camera = camera;
+                    std::memcpy(g_holdKeep.own, saved, sizeof(saved));
+                    std::memcpy(g_holdKeep.left, rdram + camera + 0x180u, sizeof(g_holdKeep.left));
+                }
+                else
+                    std::memcpy(rdram + camera + 0x180u, saved, sizeof(saved));
                 return;
             }
             if (g_vrHolding && camera == playerCamera)

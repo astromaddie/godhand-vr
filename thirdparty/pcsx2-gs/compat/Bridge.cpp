@@ -733,10 +733,10 @@ namespace
             {
                 s_lastFields = s.fields;
                 std::fprintf(stderr, "[pcsx2-gs] stereo: fields %llu replayed %llu skipped %llu, draws world %llu hud %llu flat %llu, "
-                             "dropped %llu, copies %llu, replay %.2f ms per replayed field, camera mid-field %llu\n",
+                             "dropped %llu, copies %llu, swaps %llu, replay %.2f ms per replayed field, camera mid-field %llu\n",
                              (unsigned long long)s.fields, (unsigned long long)s.replayed, (unsigned long long)s.skipped,
                              (unsigned long long)s.draws_world, (unsigned long long)s.draws_hud, (unsigned long long)s.draws_flat,
-                             (unsigned long long)s.tris_dropped, (unsigned long long)s.copies,
+                             (unsigned long long)s.tris_dropped, (unsigned long long)s.copies, (unsigned long long)s.swaps,
                              s.replayed ? s.replay_ms / (double)s.replayed : 0.0, (unsigned long long)s.camera_mid_field);
             }
             // The headset's line (settings-standard.md 8), every 10 s: eye frames a second, missed display frames,
