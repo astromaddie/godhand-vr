@@ -142,6 +142,20 @@ namespace pcsx2gs::stereo
 		// the headset is in view), 0 when focused, -1 without a session or in a forced (standby) run.
 		int Hold();
 		void RequestRecentre(); // any thread: recentre at the next eye frame (the View hold)
+		// The headset's controllers as one gamepad (OpenXR actions on the Frame profile, synced on the eye thread).
+		// Buttons are bits in SDL3's gamepad button order (South, East, West, North, Back, Guide, Start, LeftStick,
+		// RightStick, LeftShoulder, RightShoulder, DPadUp, DPadDown, DPadLeft, DPadRight); axes LeftX, LeftY, RightX,
+		// RightY (-1..1, down and right positive), LeftTrigger, RightTrigger (0..1). live: the session is focused (or a
+		// forced run) and the actions are attached; while it isn't, everything reads released.
+		struct Pad
+		{
+			bool live = false;
+			uint32_t buttons = 0;
+			float axes[6] = {};
+		};
+		// Any thread: the newest snapshot, and the game's motors for the controllers' haptics (0..1: large on the left
+		// hand, small on the right). False without a session.
+		bool TakePad(Pad& out, float large, float small);
 		// GS thread, at the field's end: each eye's picture (src: the frame's part of it, in texels) into the
 		// swapchains, shown with the poses it was drawn for.
 		// scene: what they show (Scene); in the cinema they go on the screen as a projection layer of their own.

@@ -79,4 +79,17 @@ namespace ps2_host_gamepads
         Steam     // Steam Deck, Steam Controller
     };
     [[nodiscard]] Style style(int device);
+
+    // A gamepad from outside SDL merged into device 0 (VR: the headset's controllers through OpenXR, which SDL can't
+    // see while the session owns them). While live, device 0 is connected, its buttons are OR-ed with the SDL pad's
+    // there (if any) and each axis takes whichever is further from rest. Set once a sample, on the window thread.
+    struct VirtualPad
+    {
+        bool live = false;
+        uint32_t buttons = 0;    // bits in Button order
+        float axes[AxisCount] = {}; // as axis()
+    };
+    void setVirtualPad(const VirtualPad &pad);
+    // Device 0's motors as setRumble last set them (0..1), for the virtual pad's haptics.
+    void virtualRumble(float &large, float &small);
 }

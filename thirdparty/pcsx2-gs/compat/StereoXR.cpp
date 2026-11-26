@@ -154,7 +154,11 @@ namespace pcsx2gs::stereo::xr
 	X(xrEnumerateSwapchainFormats) X(xrEnumerateViewConfigurationViews) X(xrCreateSwapchain) X(xrDestroySwapchain)    \
 	X(xrEnumerateSwapchainImages) X(xrAcquireSwapchainImage) X(xrWaitSwapchainImage) X(xrReleaseSwapchainImage)        \
 	X(xrPollEvent) X(xrBeginSession) X(xrEndSession) X(xrRequestExitSession) X(xrWaitFrame) X(xrBeginFrame)            \
-	X(xrEndFrame) X(xrLocateViews) X(xrLocateSpace) X(xrResultToString) X(xrEnumerateEnvironmentBlendModes)
+	X(xrEndFrame) X(xrLocateViews) X(xrLocateSpace) X(xrResultToString) X(xrEnumerateEnvironmentBlendModes)            \
+	X(xrStringToPath) X(xrPathToString) X(xrCreateActionSet) X(xrDestroyActionSet) X(xrCreateAction)                   \
+	X(xrSuggestInteractionProfileBindings) X(xrAttachSessionActionSets) X(xrSyncActions) X(xrGetActionStateBoolean)    \
+	X(xrGetActionStateFloat) X(xrGetActionStateVector2f) X(xrApplyHapticFeedback) X(xrStopHapticFeedback)              \
+	X(xrGetCurrentInteractionProfile)
 
 		struct Api
 		{
@@ -198,6 +202,7 @@ namespace pcsx2gs::stereo::xr
 			std::atomic<int> state{XR_SESSION_STATE_UNKNOWN};
 			std::atomic<bool> running{false}, quit{false}, should_render{false};
 			bool has_refresh = false;
+			bool has_frame_profile = false;
 			Eye eyes[2];
 			uint32_t w = 0, h = 0;
 			int64_t format = 0;
@@ -377,6 +382,12 @@ namespace pcsx2gs::stereo::xr
 			x.has_refresh = offered(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
 			if (x.has_refresh)
 				on.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+			// The Frame's controllers (not in the pinned headers: the name is the runtime's).
+			x.has_frame_profile = offered("XR_VALVE_frame_controller_interaction");
+			if (x.has_frame_profile)
+				on.push_back("XR_VALVE_frame_controller_interaction");
+			else
+				std::fprintf(stderr, "[openxr] the runtime has no XR_VALVE_frame_controller_interaction: no controller actions\n");
 			XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
 			std::snprintf(ci.applicationInfo.applicationName, XR_MAX_APPLICATION_NAME_SIZE, "God Hand Frame VR");
 			std::snprintf(ci.applicationInfo.engineName, XR_MAX_ENGINE_NAME_SIZE, "GHR");
@@ -573,6 +584,445 @@ namespace pcsx2gs::stereo::xr
 			a.xrDestroySpace(local);
 		}
 
+		// ---- the controllers as one gamepad (docs/VR_ARCHITECTURE.md, Controls) ----
+		// GHR's own pad layout on the Frame profile: the right controller's A, B, X, Y are the face buttons, the left's
+		// D-pad the D-pad, View Back (Select), Menu Start, bumpers the shoulders (L1, R1), triggers the triggers (L2,
+		// R2), sticks and their clicks. Grips aren't bound. Paired controls are one action with a subaction path per hand
+		// to keep the count low. Bits and axes as Stereo.h's Pad.
+		enum PadBit
+		{
+			kSouth = 0, kEast = 1, kWest = 2, kNorth = 3, kBack = 4, kStart = 6, kLStick = 7, kRStick = 8,
+			kLShoulder = 9, kRShoulder = 10, kUp = 11, kDown = 12, kLeft = 13, kRight = 14,
+			// arming bits for the analog controls (Pad never carries these)
+			kArmLStick = 16, kArmRStick = 17, kArmLT = 18, kArmRT = 19
+		};
+
+		struct PadRaw
+		{
+			uint32_t buttons = 0;
+			float axes[6] = {};
+		};
+
+		struct PadActions
+		{
+			XrActionSet set = XR_NULL_HANDLE;
+			XrPath hands[2] = {XR_NULL_PATH, XR_NULL_PATH};
+			XrAction stick = XR_NULL_HANDLE, stick_click = XR_NULL_HANDLE, bumper = XR_NULL_HANDLE, trigger = XR_NULL_HANDLE,
+					 haptic = XR_NULL_HANDLE;                                                                                // per hand
+			XrAction a = XR_NULL_HANDLE, b = XR_NULL_HANDLE, x = XR_NULL_HANDLE, y = XR_NULL_HANDLE, menu = XR_NULL_HANDLE; // right
+			XrAction up = XR_NULL_HANDLE, down = XR_NULL_HANDLE, left = XR_NULL_HANDLE, right = XR_NULL_HANDLE,
+					 view = XR_NULL_HANDLE; // left
+			bool attached = false;
+			double attached_at = -1;
+		} g_act;
+
+		// Written by the eye thread, taken by the game's input thread.
+		std::mutex g_pad_mutex;
+		Pad g_pad_out;
+		float g_rumble[2] = {}; // large, small (the game's motors on pad 1)
+
+		// The eye thread's own.
+		struct PadLoop
+		{
+			bool live = false;
+			uint32_t armed = 0; // controls seen released since input went live: a held one doesn't act until let go
+			uint32_t last_buttons = 0;
+			int last_axes[6] = {};
+			int logged = 0;
+			float sent[2] = {};
+			double sent_at[2] = {};
+			bool profiles_logged = false;
+			// PS2X_VR_PAD_SCRIPT (diagnostic): scripted action values in place of the controllers'
+			std::string script;
+			double script_check = 0;
+			struct Step
+			{
+				PadRaw raw;
+				double seconds = 0;
+				std::string text;
+			};
+			std::vector<Step> steps;
+			size_t step = 0;
+			double step_at = 0;
+		} g_pl;
+
+		XrPath ToPath(const char* s)
+		{
+			XrPath p = XR_NULL_PATH;
+			a.xrStringToPath(x.instance, s, &p);
+			return p;
+		}
+
+		bool MakeAction(XrAction& out, const char* name, const char* loc, XrActionType type, bool hands)
+		{
+			XrActionCreateInfo ci{XR_TYPE_ACTION_CREATE_INFO};
+			ci.actionType = type;
+			std::snprintf(ci.actionName, sizeof(ci.actionName), "%s", name);
+			std::snprintf(ci.localizedActionName, sizeof(ci.localizedActionName), "%s", loc);
+			if (hands)
+			{
+				ci.countSubactionPaths = 2;
+				ci.subactionPaths = g_act.hands;
+			}
+			return Ok(a.xrCreateAction(g_act.set, &ci, &out), name);
+		}
+
+		bool Suggest(const std::vector<std::pair<XrAction, const char*>>& binds, const char* what)
+		{
+			std::vector<XrActionSuggestedBinding> list;
+			for (const auto& [act, path] : binds)
+				list.push_back({act, ToPath(path)});
+			XrInteractionProfileSuggestedBinding s{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+			s.interactionProfile = ToPath("/interaction_profiles/valve/frame_controller_valve");
+			s.suggestedBindings = list.data();
+			s.countSuggestedBindings = static_cast<uint32_t>(list.size());
+			const XrResult r = a.xrSuggestInteractionProfileBindings(x.instance, &s);
+			char name[XR_MAX_RESULT_STRING_SIZE] = {};
+			if (XR_FAILED(a.xrResultToString(x.instance, r, name)))
+				std::snprintf(name, sizeof(name), "%d", static_cast<int>(r));
+			std::fprintf(stderr, "[openxr] suggest /interaction_profiles/valve/frame_controller_valve (%zu bindings, %s): %s\n", list.size(),
+				what, name);
+			return XR_SUCCEEDED(r);
+		}
+
+		// After the session is made, before the eye thread: the action set, the Frame profile's bindings, attached once.
+		void CreatePadActions()
+		{
+			if (!x.has_frame_profile)
+				return;
+			XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
+			std::snprintf(si.actionSetName, sizeof(si.actionSetName), "gamepad");
+			std::snprintf(si.localizedActionSetName, sizeof(si.localizedActionSetName), "Gamepad");
+			if (!Ok(a.xrCreateActionSet(x.instance, &si, &g_act.set), "xrCreateActionSet"))
+				return;
+			g_act.hands[0] = ToPath("/user/hand/left");
+			g_act.hands[1] = ToPath("/user/hand/right");
+			const XrActionType B = XR_ACTION_TYPE_BOOLEAN_INPUT, F = XR_ACTION_TYPE_FLOAT_INPUT, V = XR_ACTION_TYPE_VECTOR2F_INPUT;
+			const bool made = MakeAction(g_act.stick, "stick", "Sticks", V, true) &&
+							  MakeAction(g_act.stick_click, "stick_click", "Stick Clicks (L3, R3)", B, true) &&
+							  MakeAction(g_act.bumper, "bumper", "Bumpers (L1, R1)", B, true) &&
+							  MakeAction(g_act.trigger, "trigger", "Triggers (L2, R2)", F, true) &&
+							  MakeAction(g_act.haptic, "rumble", "Rumble", XR_ACTION_TYPE_VIBRATION_OUTPUT, true) &&
+							  MakeAction(g_act.a, "cross", "Cross", B, false) && MakeAction(g_act.b, "circle", "Circle", B, false) &&
+							  MakeAction(g_act.x, "square", "Square", B, false) && MakeAction(g_act.y, "triangle", "Triangle", B, false) &&
+							  MakeAction(g_act.menu, "start", "Start", B, false) &&
+							  MakeAction(g_act.view, "select", "Select (Hold to Recentre)", B, false) &&
+							  MakeAction(g_act.up, "dpad_up", "D-Pad Up", B, false) && MakeAction(g_act.down, "dpad_down", "D-Pad Down", B, false) &&
+							  MakeAction(g_act.left, "dpad_left", "D-Pad Left", B, false) &&
+							  MakeAction(g_act.right, "dpad_right", "D-Pad Right", B, false);
+			if (!made)
+			{
+				std::fprintf(stderr, "[openxr] controller actions unavailable (an action wasn't made)\n");
+				return;
+			}
+			// Every path here is in tools/steam_frame/check_xr_bindings.py's component list for the Frame profile.
+			std::vector<std::pair<XrAction, const char*>> binds = {
+				{g_act.stick, "/user/hand/left/input/thumbstick"},
+				{g_act.stick, "/user/hand/right/input/thumbstick"},
+				{g_act.bumper, "/user/hand/left/input/bumper/click"},
+				{g_act.bumper, "/user/hand/right/input/bumper/click"},
+				{g_act.trigger, "/user/hand/left/input/trigger/value"},
+				{g_act.trigger, "/user/hand/right/input/trigger/value"},
+				{g_act.haptic, "/user/hand/left/output/haptic"},
+				{g_act.haptic, "/user/hand/right/output/haptic"},
+				{g_act.a, "/user/hand/right/input/a/click"},
+				{g_act.b, "/user/hand/right/input/b/click"},
+				{g_act.x, "/user/hand/right/input/x/click"},
+				{g_act.y, "/user/hand/right/input/y/click"},
+				{g_act.menu, "/user/hand/right/input/menu/click"},
+				{g_act.view, "/user/hand/left/input/view/click"},
+				{g_act.up, "/user/hand/left/input/dpad_up/click"},
+				{g_act.down, "/user/hand/left/input/dpad_down/click"},
+				{g_act.left, "/user/hand/left/input/dpad_left/click"},
+				{g_act.right, "/user/hand/left/input/dpad_right/click"},
+			};
+			auto clicks = binds;
+			clicks.push_back({g_act.stick_click, "/user/hand/left/input/thumbstick/click"});
+			clicks.push_back({g_act.stick_click, "/user/hand/right/input/thumbstick/click"});
+			// One path the profile lacks refuses the whole profile: without the stick clicks if they're the trouble.
+			if (!Suggest(clicks, "with the stick clicks") && !Suggest(binds, "without the stick clicks"))
+			{
+				std::fprintf(stderr, "[openxr] controller actions unavailable (the Frame profile refused)\n");
+				return;
+			}
+			XrSessionActionSetsAttachInfo at{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+			at.countActionSets = 1;
+			at.actionSets = &g_act.set;
+			g_act.attached = Ok(a.xrAttachSessionActionSets(x.session, &at), "xrAttachSessionActionSets");
+			g_act.attached_at = NowS();
+			std::fprintf(stderr, "[openxr] controller actions %s\n", g_act.attached ? "attached: the controllers are the first gamepad" : "unavailable");
+		}
+
+		void DestroyPadActions()
+		{
+			if (g_act.set)
+				a.xrDestroyActionSet(g_act.set);
+			g_act = PadActions{};
+			g_pl = PadLoop{};
+			std::lock_guard<std::mutex> lock(g_pad_mutex);
+			g_pad_out = Pad{};
+			g_rumble[0] = g_rumble[1] = 0;
+		}
+
+		void LogProfiles(const char* why)
+		{
+			if (!g_act.attached)
+				return;
+			std::string line;
+			for (int h = 0; h < 2; h++)
+			{
+				XrInteractionProfileState st{XR_TYPE_INTERACTION_PROFILE_STATE};
+				char name[XR_MAX_PATH_LENGTH] = "none";
+				uint32_t n = 0;
+				const XrResult r = a.xrGetCurrentInteractionProfile(x.session, g_act.hands[h], &st);
+				if (XR_FAILED(r))
+					std::snprintf(name, sizeof(name), "error %d", static_cast<int>(r));
+				else if (st.interactionProfile != XR_NULL_PATH)
+					a.xrPathToString(x.instance, st.interactionProfile, sizeof(name), &n, name);
+				line += h == 0 ? " left " : ", right ";
+				line += name;
+			}
+			std::fprintf(stderr, "[openxr] active interaction profile (%s):%s\n", why, line.c_str());
+		}
+
+		// PS2X_VR_PAD_SCRIPT=<file> (diagnostic): when the file appears the eye thread reads it, deletes it and plays it
+		// as the controllers' action values, through the same snapshot as real presses. Tokens are <controls>:<ms>, the
+		// controls joined by '+': a b x y lb rb lt rt ls rs view menu up down left right, and lx= ly= rx= ry= with a
+		// value (OpenXR's sign: y up positive). "wait:<ms>" holds nothing.
+		bool ParseStep(const std::string& token, PadLoop::Step& step)
+		{
+			const size_t colon = token.rfind(':');
+			const std::string controls = colon == std::string::npos ? token : token.substr(0, colon);
+			step.seconds = (colon == std::string::npos ? 200.0 : std::atof(token.c_str() + colon + 1)) / 1000.0;
+			step.text = token;
+			if (controls == "wait")
+				return true;
+			size_t at = 0;
+			while (at <= controls.size())
+			{
+				const size_t plus = std::min(controls.find('+', at), controls.size());
+				const std::string c = controls.substr(at, plus - at);
+				at = plus + 1;
+				const size_t eq = c.find('=');
+				const std::string name = c.substr(0, eq);
+				const float v = eq == std::string::npos ? 1.0f : static_cast<float>(std::atof(c.c_str() + eq + 1));
+				static const std::pair<const char*, int> kButtons[] = {{"a", kSouth}, {"b", kEast}, {"x", kWest}, {"y", kNorth},
+					{"view", kBack}, {"menu", kStart}, {"ls", kLStick}, {"rs", kRStick}, {"lb", kLShoulder}, {"rb", kRShoulder},
+					{"up", kUp}, {"down", kDown}, {"left", kLeft}, {"right", kRight}};
+				bool known = false;
+				for (const auto& [n, bit] : kButtons)
+					if (name == n)
+						step.raw.buttons |= 1u << bit, known = true;
+				if (name == "lx") step.raw.axes[0] = v, known = true;
+				if (name == "ly") step.raw.axes[1] = -v, known = true;
+				if (name == "rx") step.raw.axes[2] = v, known = true;
+				if (name == "ry") step.raw.axes[3] = -v, known = true;
+				if (name == "lt") step.raw.axes[4] = v, known = true;
+				if (name == "rt") step.raw.axes[5] = v, known = true;
+				if (!known)
+					return false;
+			}
+			return true;
+		}
+
+		// The scripted step now, if a script plays.
+		const PadRaw* ScriptStep(double now)
+		{
+			PadLoop& p = g_pl;
+			if (p.script.empty())
+				return nullptr;
+			if (p.step >= p.steps.size() && now - p.script_check > 0.25)
+			{
+				p.script_check = now;
+				if (FILE* f = std::fopen(p.script.c_str(), "r"))
+				{
+					std::string text;
+					char buf[512];
+					size_t n;
+					while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
+						text.append(buf, n);
+					std::fclose(f);
+					std::remove(p.script.c_str());
+					p.steps.clear();
+					p.step = 0;
+					size_t at = 0;
+					while ((at = text.find_first_not_of(" \t\r\n", at)) != std::string::npos)
+					{
+						const size_t end = std::min(text.find_first_of(" \t\r\n", at), text.size());
+						PadLoop::Step s;
+						if (ParseStep(text.substr(at, end - at), s))
+							p.steps.push_back(s);
+						else
+							std::fprintf(stderr, "[vr-pad] script: unknown step %s\n", text.substr(at, end - at).c_str());
+						at = end;
+					}
+					p.step_at = now;
+					std::fprintf(stderr, "[vr-pad] script: %zu steps\n", p.steps.size());
+				}
+			}
+			while (p.step < p.steps.size() && now - p.step_at >= p.steps[p.step].seconds)
+			{
+				p.step_at += p.steps[p.step].seconds;
+				p.step++;
+			}
+			if (p.step >= p.steps.size())
+				return nullptr;
+			return &p.steps[p.step].raw;
+		}
+
+		void ReadActions(PadRaw& raw)
+		{
+			XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+			const auto boolean = [&](XrAction act, int hand) {
+				gi.action = act;
+				gi.subactionPath = hand >= 0 ? g_act.hands[hand] : XR_NULL_PATH;
+				XrActionStateBoolean s{XR_TYPE_ACTION_STATE_BOOLEAN};
+				return XR_SUCCEEDED(a.xrGetActionStateBoolean(x.session, &gi, &s)) && s.isActive && s.currentState;
+			};
+			const auto scalar = [&](XrAction act, int hand) {
+				gi.action = act;
+				gi.subactionPath = g_act.hands[hand];
+				XrActionStateFloat s{XR_TYPE_ACTION_STATE_FLOAT};
+				return XR_SUCCEEDED(a.xrGetActionStateFloat(x.session, &gi, &s)) && s.isActive ? s.currentState : 0.0f;
+			};
+			const auto vec = [&](int hand, float& vx, float& vy) {
+				gi.action = g_act.stick;
+				gi.subactionPath = g_act.hands[hand];
+				XrActionStateVector2f s{XR_TYPE_ACTION_STATE_VECTOR2F};
+				if (XR_SUCCEEDED(a.xrGetActionStateVector2f(x.session, &gi, &s)) && s.isActive)
+					vx = s.currentState.x, vy = -s.currentState.y; // the game's y is down
+			};
+			const std::pair<XrAction, int> rightButtons[] = {{g_act.a, kSouth}, {g_act.b, kEast}, {g_act.x, kWest}, {g_act.y, kNorth},
+				{g_act.menu, kStart}};
+			const std::pair<XrAction, int> leftButtons[] = {{g_act.view, kBack}, {g_act.up, kUp}, {g_act.down, kDown}, {g_act.left, kLeft},
+				{g_act.right, kRight}};
+			for (const auto& [act, bit] : rightButtons)
+				raw.buttons |= boolean(act, -1) ? 1u << bit : 0u;
+			for (const auto& [act, bit] : leftButtons)
+				raw.buttons |= boolean(act, -1) ? 1u << bit : 0u;
+			raw.buttons |= boolean(g_act.stick_click, 0) ? 1u << kLStick : 0u;
+			raw.buttons |= boolean(g_act.stick_click, 1) ? 1u << kRStick : 0u;
+			raw.buttons |= boolean(g_act.bumper, 0) ? 1u << kLShoulder : 0u;
+			raw.buttons |= boolean(g_act.bumper, 1) ? 1u << kRShoulder : 0u;
+			vec(0, raw.axes[0], raw.axes[1]);
+			vec(1, raw.axes[2], raw.axes[3]);
+			raw.axes[4] = std::clamp(scalar(g_act.trigger, 0), 0.0f, 1.0f);
+			raw.axes[5] = std::clamp(scalar(g_act.trigger, 1), 0.0f, 1.0f);
+		}
+
+		void Haptic(int hand, float amplitude)
+		{
+			XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
+			hi.action = g_act.haptic;
+			hi.subactionPath = g_act.hands[hand];
+			if (amplitude <= 0)
+			{
+				a.xrStopHapticFeedback(x.session, &hi);
+				return;
+			}
+			XrHapticVibration v{XR_TYPE_HAPTIC_VIBRATION};
+			v.amplitude = std::min(amplitude, 1.0f);
+			v.duration = 150'000'000; // refreshed while it runs, so it stops by itself if we do
+			v.frequency = XR_FREQUENCY_UNSPECIFIED;
+			a.xrApplyHapticFeedback(x.session, &hi, reinterpret_cast<const XrHapticBaseHeader*>(&v));
+		}
+
+		// Eye thread, each frame after xrWaitFrame: sync the actions, gate them, publish the snapshot, drive the haptics.
+		void SyncPad()
+		{
+			if (!g_act.attached)
+				return;
+			PadLoop& p = g_pl;
+			const double now = NowS();
+			if (!p.profiles_logged && now - g_act.attached_at > 2.0)
+			{
+				p.profiles_logged = true;
+				LogProfiles("2 s after attaching");
+			}
+			const bool focused = x.state.load() == XR_SESSION_STATE_FOCUSED;
+			const bool live = focused || x.force;
+			if (live != p.live)
+			{
+				p.live = live;
+				p.armed = 0;
+				std::fprintf(stderr, "[vr-pad] %s\n", live ? "controllers live as the first gamepad" : "not focused: controller input ignored");
+			}
+			PadRaw raw;
+			XrActiveActionSet as{g_act.set, XR_NULL_PATH};
+			XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
+			si.countActiveActionSets = 1;
+			si.activeActionSets = &as;
+			if (live && a.xrSyncActions(x.session, &si) == XR_SUCCESS)
+				ReadActions(raw);
+			if (const PadRaw* s = ScriptStep(now); s && live)
+			{
+				raw.buttons |= s->buttons;
+				for (int i = 0; i < 6; i++)
+					if (s->axes[i] != 0)
+						raw.axes[i] = s->axes[i];
+			}
+			// A control acts only once it has been seen released since input went live (focus back, the session's
+			// start): a button held through the system menu doesn't press, a pushed stick doesn't walk.
+			Pad out;
+			out.live = live;
+			if (live)
+			{
+				for (int b = 0; b <= kRight; b++)
+					if (!(raw.buttons & (1u << b)))
+						p.armed |= 1u << b;
+				if (std::hypot(raw.axes[0], raw.axes[1]) < 0.3f)
+					p.armed |= 1u << kArmLStick;
+				if (std::hypot(raw.axes[2], raw.axes[3]) < 0.3f)
+					p.armed |= 1u << kArmRStick;
+				if (raw.axes[4] < 0.15f)
+					p.armed |= 1u << kArmLT;
+				if (raw.axes[5] < 0.15f)
+					p.armed |= 1u << kArmRT;
+				out.buttons = raw.buttons & p.armed & 0xFFFFu;
+				const int arm[6] = {kArmLStick, kArmLStick, kArmRStick, kArmRStick, kArmLT, kArmRT};
+				for (int i = 0; i < 6; i++)
+					out.axes[i] = (p.armed & (1u << arm[i])) ? std::clamp(raw.axes[i], i >= 4 ? 0.0f : -1.0f, 1.0f) : 0.0f;
+			}
+			// The log: every change while a script plays, the first 60 otherwise (a wear test's presses).
+			int coarse[6];
+			for (int i = 0; i < 6; i++)
+				coarse[i] = static_cast<int>(std::lround(out.axes[i] * 4));
+			if ((out.buttons != p.last_buttons || !std::equal(coarse, coarse + 6, p.last_axes)) && (!p.script.empty() || p.logged < 60))
+			{
+				p.logged++;
+				std::fprintf(stderr, "[vr-pad] buttons 0x%04x sticks %.2f %.2f %.2f %.2f triggers %.2f %.2f\n", out.buttons, out.axes[0],
+					out.axes[1], out.axes[2], out.axes[3], out.axes[4], out.axes[5]);
+			}
+			p.last_buttons = out.buttons;
+			std::copy(coarse, coarse + 6, p.last_axes);
+			float rumble[2];
+			{
+				std::lock_guard<std::mutex> lock(g_pad_mutex);
+				g_pad_out = out;
+				rumble[0] = g_rumble[0];
+				rumble[1] = g_rumble[1];
+			}
+			// The game's motors (and the recentre buzz) on the controllers: large on the left, small on the right.
+			for (int h = 0; h < 2; h++)
+			{
+				const float want = live ? rumble[h] : 0.0f;
+				if (want > 0.02f)
+				{
+					if (std::fabs(want - p.sent[h]) > 0.02f || now - p.sent_at[h] > 0.05)
+					{
+						Haptic(h, want);
+						p.sent[h] = want;
+						p.sent_at[h] = now;
+					}
+				}
+				else if (p.sent[h] > 0)
+				{
+					Haptic(h, 0);
+					p.sent[h] = 0;
+				}
+			}
+		}
+
 		void PollEvents()
 		{
 			XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
@@ -605,6 +1055,8 @@ namespace pcsx2gs::stereo::xr
 					else
 						x.focused_since = -1;
 				}
+				else if (ev.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED)
+					LogProfiles("changed");
 				else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING)
 					x.recentre_pending = true; // a system recentre: take it the same way
 				else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING)
@@ -882,6 +1334,7 @@ namespace pcsx2gs::stereo::xr
 					continue;
 				}
 				const double t_waited = NowS();
+				SyncPad();
 				const bool render = fs.shouldRender || x.force;
 				x.should_render = render;
 				// Where the eyes will be: for the next field's reconstruction and the game camera's steering.
@@ -1108,6 +1561,10 @@ namespace pcsx2gs::stereo::xr
 			Stop();
 			return;
 		}
+		CreatePadActions();
+		g_pl.script = Env("PS2X_VR_PAD_SCRIPT", "");
+		if (!g_pl.script.empty())
+			std::fprintf(stderr, "[vr-pad] scripted controller input (diagnostic) from %s\n", g_pl.script.c_str());
 		g_paced.hz = static_cast<float>(std::atof(Env("PS2X_VR_FORCE_HZ", "0")));
 		g_paced.span = std::clamp(static_cast<float>(std::atof(Env("PS2X_VR_FORCE_HZ_SPAN", "2"))), 0.1f, 10.0f);
 		g_paced.hold_ms = std::clamp(static_cast<float>(std::atof(Env("PS2X_VR_FORCE_HOLD_MS", "0"))), 0.0f, 20.0f);
@@ -1166,6 +1623,7 @@ namespace pcsx2gs::stereo::xr
 		if (x.play)
 			a.xrDestroySpace(x.play);
 		x.view = x.play = XR_NULL_HANDLE;
+		DestroyPadActions();
 		if (x.session)
 			a.xrDestroySession(x.session);
 		x.session = XR_NULL_HANDLE;
@@ -1187,6 +1645,19 @@ namespace pcsx2gs::stereo::xr
 	{
 		if (x.session)
 			x.recentre_request = true;
+	}
+	bool TakePad(Pad& out, float large, float small)
+	{
+		out = Pad{};
+		if (!x.session)
+			return false;
+		std::lock_guard<std::mutex> lock(g_pad_mutex);
+		g_rumble[0] = std::clamp(large, 0.0f, 1.0f);
+		g_rumble[1] = std::clamp(small, 0.0f, 1.0f);
+		// Focus can go while the eye thread isn't syncing (the session stopping): released then, whatever it last saw.
+		if (x.running.load() && (x.state.load() == XR_SESSION_STATE_FOCUSED || x.force))
+			out = g_pad_out;
+		return true;
 	}
 }
 
@@ -1344,6 +1815,11 @@ namespace pcsx2gs::stereo::xr
 	bool Active() { return false; }
 	int Hold() { return -1; }
 	void RequestRecentre() {}
+	bool TakePad(Pad& out, float, float)
+	{
+		out = Pad{};
+		return false;
+	}
 }
 namespace pcsx2gs::stereo::vk
 {

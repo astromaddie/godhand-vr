@@ -2402,6 +2402,25 @@ namespace ps2_host_input
             g_vrBuzzDevice = -1; // the game's own rumble again from the next sample
     }
 
+    // VR: the headset's controllers (OpenXR actions on the GS's eye thread, GSPcsx2Backend::VrPad) as SDL-0, merged with
+    // whatever SDL has there, so the default bindings, the menus, the prompts and the View hold read them as a pad. The
+    // game's motors for pad 1 go back with each call and play on the controllers.
+    void vrPad()
+    {
+        static const bool vr = []
+        {
+            const char *v = std::getenv("PS2X_VR_STEREO");
+            return v && *v && std::strcmp(v, "0") != 0;
+        }();
+        if (!vr)
+            return;
+        ps2_host_gamepads::VirtualPad pad;
+        float large = 0.0f, small = 0.0f;
+        ps2_host_gamepads::virtualRumble(large, small);
+        pad.live = GSPcsx2Backend::VrPad(&pad.buttons, pad.axes, ps2_host_gamepads::AxisCount, large, small);
+        ps2_host_gamepads::setVirtualPad(pad);
+    }
+
     void vrControl()
     {
         static const bool vr = []
@@ -2462,6 +2481,7 @@ namespace ps2_host_input
     void sample()
     {
         ps2_host_gamepads::update();
+        vrPad();
         vrControl();
         updateVibration();
         vrBuzz();
