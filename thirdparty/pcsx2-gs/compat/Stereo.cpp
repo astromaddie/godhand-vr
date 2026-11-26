@@ -423,6 +423,25 @@ namespace pcsx2gs::stereo
 			return false;
 		}
 
+		// Whether every picture a texture reads is a narrow page (128 pixels wide or less, never the display): the font
+		// and icon pages the game draws into at 0x3900..0x3B00. A sprite smaller than the screen reading one is 2D text
+		// (the map screen's NEXT line after a room change), not a pass over the frame.
+		bool ReadsNarrowPage(uint32_t tbp)
+		{
+			for (uint32_t s : g_dispSeen)
+				if (s != 0xFFFFFFFFu && tbp >= (s << 5) && tbp < (s << 5) + 10u * 512u)
+					return false;
+			bool any = false;
+			for (const Touched& t : g_touched)
+				if (tbp >= t.bp && tbp < t.bp + std::max(1u, t.bw) * 512u)
+				{
+					if (t.bw > 2u)
+						return false;
+					any = true;
+				}
+			return any;
+		}
+
 		// A billboard vertex (Q = 1, depth from Z through the world fit) with a usable depth: 0.2 to 400 m, and not one
 		// the game's clipper threw far off the screen.
 		bool BillboardVertex(const DrawCtx& d, uint32_t i, double za, double zb)
@@ -1352,13 +1371,7 @@ namespace pcsx2gs::stereo
 		else
 		{
 			// 2D. Full-screen passes and anything reading a picture stay as they are.
-			if (d.tme && ReadsPicture(d.tex_tbp))
-			{
-				g_stats.draws_flat++;
-				LogDraw(d, "reads-picture");
-				return;
-			}
-			if (!d.tme)
+			bool fullScreen = false;
 			{
 				int x0 = 0xFFFF, x1 = 0, y0 = 0xFFFF, y1 = 0;
 				for (uint32_t i = 0; i < d.nverts; i++)
@@ -1368,7 +1381,17 @@ namespace pcsx2gs::stereo
 					y0 = std::min<int>(y0, d.verts[i].XYZ.Y);
 					y1 = std::max<int>(y1, d.verts[i].XYZ.Y);
 				}
-				if ((x1 - x0) / 16.0 >= 2.0 * hw * 0.95 && (y1 - y0) / 16.0 >= 2.0 * hh * 0.95)
+				fullScreen = (x1 - x0) / 16.0 >= 2.0 * hw * 0.95 && (y1 - y0) / 16.0 >= 2.0 * hh * 0.95;
+			}
+			if (d.tme && ReadsPicture(d.tex_tbp) && (fullScreen || mode == Identity || !ReadsNarrowPage(d.tex_tbp)))
+			{
+				g_stats.draws_flat++;
+				LogDraw(d, "reads-picture");
+				return;
+			}
+			if (!d.tme)
+			{
+				if (fullScreen)
 				{
 					g_stats.draws_flat++;
 					LogDraw(d, "full-screen");
