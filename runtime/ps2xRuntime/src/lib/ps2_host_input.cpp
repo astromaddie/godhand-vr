@@ -2467,7 +2467,9 @@ namespace ps2_host_input
         }
         if (hold != lastHold)
         {
-            std::cerr << "[vr] headset " << (hold == 1 ? "not focused: the game holds" : hold == 0 ? "focused" : "not in use") << std::endl;
+            std::cerr << "[vr] headset "
+                      << (hold == 1 ? "not focused: the game holds" : hold == 0 ? "focused" : hold == 2 ? "worn during a test run: the game quits" : "not in use")
+                      << std::endl;
             lastHold = hold;
         }
         if (hold == 1 && !ourPause && !ps2x::timecontrol::paused())

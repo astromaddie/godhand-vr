@@ -213,6 +213,11 @@ namespace pcsx2gs::stereo::xr
 			std::thread thread;
 			bool force = false;
 			float diag_yaw = 0, diag_pitch = 0, swing_deg = 0, swing_s = 0;
+			// Round 9: the test settings this run has (empty: none), and whether the session went focused with them
+			// (someone put the headset on during a test run): the scripted input stops at once and the game quits.
+			std::string test_settings;
+			std::atomic<bool> worn_test{false};
+			double guard_selftest_at = 0;
 			// The pair the eye thread shows (written by the GS thread, both under pair_mutex).
 			std::mutex pair_mutex;
 			Pair pair;
@@ -1025,6 +1030,22 @@ namespace pcsx2gs::stereo::xr
 			}
 		}
 
+		// Visible or focused means the headset is on someone's head: unworn runs, forced or not, stay SYNCHRONIZED (3)
+		// the whole run (every round 7 run); round 8's went 4 then 5 when the user put it on. A test run must never play
+		// into a wearer's hands: the script stops now and the game quits cleanly (main.cpp's guard, through Hold() == 2).
+		void TripTestGuard(int state, const char* why)
+		{
+			if (x.test_settings.empty() || x.worn_test)
+				return;
+			x.worn_test = true;
+			g_pl.steps.clear();
+			g_pl.script.clear();
+			for (int i = 0; i < 3; i++)
+				std::fprintf(stderr, "[vr] SAFETY: session state %d (someone is wearing the headset%s) during a test run (%s): scripted input stopped, the game quits\n",
+					state, why, x.test_settings.c_str());
+			std::fflush(stderr);
+		}
+
 		void PollEvents()
 		{
 			XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
@@ -1052,6 +1073,8 @@ namespace pcsx2gs::stereo::xr
 						x.running = false;
 						x.quit = true;
 					}
+					if (sc->state == XR_SESSION_STATE_VISIBLE || sc->state == XR_SESSION_STATE_FOCUSED)
+						TripTestGuard(static_cast<int>(sc->state), "");
 					if (sc->state == XR_SESSION_STATE_FOCUSED)
 						x.focused_since = NowS();
 					else
@@ -1064,6 +1087,13 @@ namespace pcsx2gs::stereo::xr
 				else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING)
 					x.quit = true;
 				ev = {XR_TYPE_EVENT_DATA_BUFFER};
+			}
+			// PS2X_VR_GUARD_SELFTEST=<s> (diagnostic): trips the guard that long after the session starts, as if someone
+			// put the headset on, to check the whole path unattended.
+			if (x.guard_selftest_at > 0 && NowS() >= x.guard_selftest_at)
+			{
+				x.guard_selftest_at = 0;
+				TripTestGuard(XR_SESSION_STATE_FOCUSED, ": the guard's self-test");
 			}
 		}
 
@@ -1451,6 +1481,7 @@ namespace pcsx2gs::stereo::xr
 								cv[1].pose.position.z, cv[0].fov.angleLeft * 57.2958, cv[0].fov.angleRight * 57.2958, cv[0].fov.angleUp * 57.2958,
 								cv[0].fov.angleDown * 57.2958, cv[1].fov.angleLeft * 57.2958, cv[1].fov.angleRight * 57.2958,
 								cv[1].fov.angleUp * 57.2958, cv[1].fov.angleDown * 57.2958);
+							std::fprintf(stderr, "[vr] cinema screen: %.2f x %.2f m at %.2f m (%.3f:1)\n", 2 * hw, 2 * hh, c.distance, hw / hh);
 						}
 					}
 					// Every change between the cinema and gameplay goes through black: in at once on the switch (the
@@ -1554,6 +1585,21 @@ namespace pcsx2gs::stereo::xr
 		if (std::atoi(Env("PS2X_VR_PTRACE", "0")) != 0)
 			prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
 		x.force = std::atoi(Env("PS2X_VR_FORCE_RENDER", "0")) != 0;
+		x.test_settings.clear();
+		x.worn_test = false;
+		for (const char* name : {"PS2X_VR_FORCE_RENDER", "PS2X_VR_FORCE_HZ", "PS2X_VR_PAD_SCRIPT", "PS2X_VR_DUMP", "PS2X_VR_DIAG_YAW",
+				 "PS2X_VR_DIAG_PITCH", "PS2X_VR_DIAG_SWING", "KAMITE_CHEATS", "KAMITE_ROOM_JUMP", "GHR_RUN_SECONDS"})
+		{
+			const char* v = std::getenv(name);
+			if (v && *v && std::strcmp(v, "0") != 0)
+				x.test_settings += (x.test_settings.empty() ? "" : " ") + std::string(name);
+		}
+		{
+			const double after = std::atof(Env("PS2X_VR_GUARD_SELFTEST", "0"));
+			x.guard_selftest_at = after > 0 ? NowS() + after : 0;
+		}
+		if (!x.test_settings.empty())
+			std::fprintf(stderr, "[vr] test run (%s): it quits if the headset is worn\n", x.test_settings.c_str());
 		x.diag_yaw = static_cast<float>(std::atof(Env("PS2X_VR_DIAG_YAW", "0")));
 		x.diag_pitch = static_cast<float>(std::atof(Env("PS2X_VR_DIAG_PITCH", "0")));
 		std::sscanf(Env("PS2X_VR_DIAG_SWING", "0:0"), "%f:%f", &x.swing_deg, &x.swing_s);
@@ -1639,6 +1685,8 @@ namespace pcsx2gs::stereo::xr
 	bool Active() { return x.session && x.running.load(); }
 	int Hold()
 	{
+		if (x.worn_test.load())
+			return 2;
 		if (!x.session || x.force || x.quit.load())
 			return -1;
 		return x.state.load() == XR_SESSION_STATE_FOCUSED ? 0 : 1;

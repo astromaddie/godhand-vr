@@ -455,6 +455,11 @@ namespace
         {"vr", "camera_shake", "PS2X_VR_CAMERA_SHAKE"},
         {"vr", "game_fov", "PS2X_VR_GAME_FOV"},
         {"vr", "head_steer", "PS2X_VR_HEAD_STEER"},
+        {"vr", "cutscenes", "PS2X_VR_CUTSCENES"},
+        {"vr", "cinema_distance", "PS2X_VR_CINEMA_DISTANCE"},
+        {"vr", "cinema_width", "PS2X_VR_CINEMA_WIDTH"},
+        {"vr", "cinema_aspect", "PS2X_VR_CINEMA_ASPECT"},
+        {"vr", "game_cameras", "PS2X_VR_GAME_CAMERAS"},
         {"video", "fightfieldofview", "KAMITE_FIGHT_FOV"},
         {"video", "cameradistance", "KAMITE_CAMERA_DISTANCE"}, // before CameraZoomOut (Oct 30): 100 - zoom out
         {"video", "camerazoomout", "KAMITE_CAMERA_ZOOM_OUT"},
@@ -799,6 +804,42 @@ namespace
         }).detach();
     }
 
+    // VR, round 9: a test run (diagnostic settings: forced render, a pad script, cheats, a room jump, a run timer) must
+    // never play into a wearer's hands. When the headset session goes focused during one (someone put it on: standby
+    // never focuses), the GS stops the scripted input and reports it (VrControl == 2); the run then stops cleanly, the
+    // same way as the time limit. Quitting rather than carrying on without the cheats: the cheats, the room jump and a
+    // save state are already in the game by then, so only a fresh start is the wearer's own game.
+    void startVrTestGuard()
+    {
+        const char *vr = std::getenv("PS2X_VR_STEREO");
+        if (!vr || !*vr || std::strcmp(vr, "0") == 0)
+            return;
+        bool test = false;
+        for (const char *name : {"PS2X_VR_FORCE_RENDER", "PS2X_VR_FORCE_HZ", "PS2X_VR_PAD_SCRIPT", "PS2X_VR_DUMP", "PS2X_VR_DIAG_YAW",
+                                 "PS2X_VR_DIAG_PITCH", "PS2X_VR_DIAG_SWING", "KAMITE_CHEATS", "KAMITE_ROOM_JUMP", "GHR_RUN_SECONDS"})
+        {
+            const char *v = std::getenv(name);
+            test = test || (v && *v && std::strcmp(v, "0") != 0);
+        }
+        if (!test)
+            return;
+        std::thread([]() {
+            while (GSPcsx2Backend::VrControl(0) != 2)
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            KM_WARN(Boot, "VR SAFETY: the headset is worn during a test run; stopping the run now");
+            for (int i = 0; i < 20; ++i)
+            {
+                if (PS2Runtime *runtime = g_capRuntime.load())
+                    runtime->requestStop();
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            }
+            KM_ERROR(Boot, "VR SAFETY: the runtime did not stop within 10 s; exiting");
+            std::fflush(stdout);
+            std::fflush(stderr);
+            endProcess(kExitOk);
+        }).detach();
+    }
+
     PS2Runtime::MissingFunctionPolicy missingFunctionPolicy()
     {
         const char *value = std::getenv("KAMITE_MISSING_FUNCTION");
@@ -1006,6 +1047,7 @@ int main(int argc, char *argv[])
     kamite::hangdump::startFromEnvironment();
     kamite::threadpolicy::startFromEnvironment(); // PS2X_THREAD_POLICY (GHR.ini: off)
     startTimeLimit();                                // counts from here: covers disc check, init and the run
+    startVrTestGuard();                              // VR: a test run stops if someone puts the headset on
 
     // The disc image: --iso, then KAMITE_ISO / [Game] Iso, then an .iso in a game folder near the exe. Without one (or
     // with one that fails the check) a windowed run shows the launcher's Install screen; the launcher also shows at
