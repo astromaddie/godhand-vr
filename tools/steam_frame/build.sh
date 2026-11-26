@@ -53,6 +53,30 @@ fi
 export KAMITE_FRAME_SYSROOT="$sysroot"
 export ZIG_GLOBAL_CACHE_DIR="$work/zig-cache" ZIG_LOCAL_CACHE_DIR="$work/zig-cache"
 
+# The OpenXR loader for the VR title (GodHandFrameVR is the same package): Khronos' loader from the pinned SDK, built
+# as a shared library with the same toolchain and shipped in lib/ (the Steam Linux Runtime container has none on the
+# library path). libpcsx2gs.so opens it with dlopen only when stereo is on.
+openxr_url="https://github.com/KhronosGroup/OpenXR-SDK/archive/refs/tags/release-1.1.63.tar.gz"
+openxr_sha="5b8dac0608f49498fe8e95f562fe6bcf0bc781e561f137348a8c251d06a88b6f"
+openxr_lib="$work/openxr/lib/libopenxr_loader.so.1.1.63"
+if [[ ! -f "$openxr_lib" ]]; then
+    if [[ ! -f "$cache/OpenXR-SDK-release-1.1.63.tar.gz" ]]; then
+        curl --fail --location --retry 3 --output "$cache/OpenXR-SDK-release-1.1.63.tar.gz.part" "$openxr_url"
+        mv -- "$cache/OpenXR-SDK-release-1.1.63.tar.gz.part" "$cache/OpenXR-SDK-release-1.1.63.tar.gz"
+    fi
+    echo "$openxr_sha  $cache/OpenXR-SDK-release-1.1.63.tar.gz" | sha256sum --check --quiet ||
+        { echo "SHA-256 mismatch: OpenXR SDK" >&2; exit 2; }
+    rm -rf -- "$work/openxr-src" "$work/openxr-build" "$work/openxr"
+    mkdir -p -- "$work/openxr-src"
+    tar -xzf "$cache/OpenXR-SDK-release-1.1.63.tar.gz" -C "$work/openxr-src" --strip-components=1
+    cmake -S "$work/openxr-src" -B "$work/openxr-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        "-DCMAKE_TOOLCHAIN_FILE=$src/cmake/toolchains/linux-arm64-frame.cmake" -DDYNAMIC_LOADER=ON -DBUILD_TESTS=OFF \
+        -DBUILD_API_LAYERS=OFF -DBUILD_WITH_WAYLAND_HEADERS=OFF -DBUILD_WITH_XCB_HEADERS=OFF \
+        -DBUILD_WITH_SYSTEM_JSONCPP=OFF "-DCMAKE_INSTALL_PREFIX=$work/openxr" -DCMAKE_INSTALL_LIBDIR=lib
+    cmake --build "$work/openxr-build" --parallel "$jobs"
+    cmake --install "$work/openxr-build"
+fi
+
 deps=()
 for name in raylib sdl3 imgui rlimgui nlohmann_json fmt; do
     [[ -d "$src/build/port/_deps/$name-src" ]] && deps+=("-DFETCHCONTENT_SOURCE_DIR_${name^^}=$src/build/port/_deps/$name-src")
@@ -81,6 +105,9 @@ for file in GHR libSDL3.so.0 libpcsx2gs.so libshaderc_shared.so.1; do
         "$objcopy" --add-gnu-debuglink="$work/debug/$file.debug" "$package/$file"
     fi
 done
+mkdir -p -- "$package/lib"
+cp -L -- "$openxr_lib" "$package/lib/libopenxr_loader.so.1"
+[[ -n "$strip" ]] && "$strip" --strip-debug "$package/lib/libopenxr_loader.so.1"
 cp -r -- "$bin/resources" "$package/"
 cp -- "$src/tools/steam_frame/LAUNCH-STEAM-FRAME.sh" "$package/"
 chmod +x "$package/LAUNCH-STEAM-FRAME.sh" "$package/GHR"
@@ -89,11 +116,13 @@ cp -- "$src/LICENSE" "$package/licenses/GHR.txt"
 cp -- "$src/thirdparty/pcsx2/COPYING.GPLv3" "$package/licenses/PCSX2.txt"
 cp -- "$src/thirdparty/pcsx2/3rdparty/vixl/LICENCE" "$package/licenses/vixl.txt"
 cp -- "$src/thirdparty/sse2neon/LICENSE" "$package/licenses/sse2neon.txt"
+cp -- "$src/thirdparty/openxr/LICENSE" "$package/licenses/OpenXR.txt"
 
 python3 "$src/tools/steam_frame/validate_elf.py" --sysroot "$sysroot" --output "$work/ELF-CHECK.json" \
-    "GHR=$package/GHR" "libpcsx2gs.so=$package/libpcsx2gs.so" "libshaderc_shared.so.1=$package/libshaderc_shared.so.1"
+    "GHR=$package/GHR" "libpcsx2gs.so=$package/libpcsx2gs.so" "libshaderc_shared.so.1=$package/libshaderc_shared.so.1" \
+    "libopenxr_loader.so.1=$package/lib/libopenxr_loader.so.1"
 python3 "$src/tools/steam_frame/write_metadata.py" --source "$src" --package "$package" \
-    --pin "sysroot=$sysroot_sha" --pin "zig=$(zig version)"
+    --pin "sysroot=$sysroot_sha" --pin "zig=$(zig version)" --pin "openxr-sdk-1.1.63=$openxr_sha"
 # The test tools frame.sh's scripted runs use (not part of the package): keyboard (xkey) and controller (vpad) input.
 "$src/tools/steam_frame/zig-cc" -O2 -o "$work/xkey" "$src/tools/steam_frame/xkey.c" \
     "-L$sysroot/usr/lib/aarch64-linux-gnu" -lXtst -lX11 -Wl,--allow-shlib-undefined

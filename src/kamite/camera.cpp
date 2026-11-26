@@ -86,8 +86,40 @@ namespace kamite
         std::atomic<float> g_dolly{1.0f};        // our distance / the game's
         std::atomic<bool> g_battle{false};       // +0x51C > 0
 
-        float fovFactor() { return g_fovPercent.load(std::memory_order_relaxed) / 100.0f; }
-        float fightFactor() { return g_fightPercent.load(std::memory_order_relaxed) / 100.0f; }
+        // VR (PS2X_VR_STEREO=1, docs/VR_ARCHITECTURE.md). The player camera gets a fixed wide fov (GHR.ini [VR]
+        // game_fov, degrees tall) so the game draws what the eyes can see, and it turns to where the head looks
+        // (head_steer) around cCamera_update: the look point is put on the head's line for the update and back after
+        // it, so the view, its culling and everything built from the camera this frame follow the head while the game's
+        // own camera logic never sees it. level_pitch (the comfort default) takes the camera's pitch from the head
+        // only; off, the head's yaw is added to the game's own direction. The turn goes to the GS with the matrix, so
+        // the eyes aren't turned twice. The game's own FieldOfView percentages stay at 100% then.
+        float vrValue(const char *name, float fallback)
+        {
+            const char *v = std::getenv(name);
+            return (v && *v) ? static_cast<float>(std::atof(v)) : fallback;
+        }
+        bool vrFull()
+        {
+            static const bool on = []() {
+                const char *v = std::getenv("PS2X_VR_STEREO");
+                return v && *v && std::strcmp(v, "0") != 0 && std::strcmp(v, "identity") != 0 && std::strcmp(v, "ipd") != 0;
+            }();
+            return on;
+        }
+        float vrFov()
+        {
+            static const float fov = std::fmin(std::fmax(vrValue("PS2X_VR_GAME_FOV", 120.0f), 0.0f), 150.0f);
+            return vrFull() && fov >= 10.0f ? fov : 0.0f;
+        }
+        bool vrSteer() { static const bool on = vrValue("PS2X_VR_HEAD_STEER", 1.0f) != 0.0f; return vrFull() && on; }
+        bool vrLevel() { static const bool on = vrValue("PS2X_VR_LEVEL_PITCH", 1.0f) != 0.0f; return on; }
+        bool vrShake() { static const bool on = vrValue("PS2X_VR_CAMERA_SHAKE", 0.0f) != 0.0f; return on; }
+        // The turn given to the camera being updated now (game thread): cameraMatrixReady sends it with the matrix.
+        uint32_t g_vrSteered = 0;
+        float g_vrSteerYaw = 0.0f, g_vrSteerPitch = 0.0f;
+
+        float fovFactor() { return vrFov() > 0.0f ? 1.0f : g_fovPercent.load(std::memory_order_relaxed) / 100.0f; }
+        float fightFactor() { return vrFov() > 0.0f ? 1.0f : g_fightPercent.load(std::memory_order_relaxed) / 100.0f; }
 
         uint32_t cameraAt(R5900Context *ctx, uint32_t offset) { return (GPR_U32(ctx, 17) + offset) & PS2_RAM_MASK; }
 
@@ -160,20 +192,20 @@ namespace kamite
         void fovEaseA(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
         {
             easeMultiplier(rdram, ctx, false);
-            storeFov(rdram, ctx, ctx->f[1] + 0.1f * (g_mul - 1.0f) * ctx->f[20]);
+            storeFov(rdram, ctx, vrFov() > 0.0f ? vrFov() : ctx->f[1] + 0.1f * (g_mul - 1.0f) * ctx->f[20]);
         }
         // 0x13B368 swc1 $f0,0x250(s1): $f0 = fov*0.9 + $f3*0.1
         void fovEaseB(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
         {
             easeMultiplier(rdram, ctx, true);
-            storeFov(rdram, ctx, ctx->f[0] + 0.1f * (g_mul - 1.0f) * ctx->f[3]);
+            storeFov(rdram, ctx, vrFov() > 0.0f ? vrFov() : ctx->f[0] + 0.1f * (g_mul - 1.0f) * ctx->f[3]);
         }
         // 0x13BBB8 swc1 $f0,0x250(s1): $f0 = 31.0, the player camera's starting fov (setCamUpdate also clears +0x51C)
         void fovReset(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
         {
             g_mul = fovFactor();
             modern::resetCamera();
-            storeFov(rdram, ctx, ctx->f[0] * g_mul);
+            storeFov(rdram, ctx, vrFov() > 0.0f ? vrFov() : ctx->f[0] * g_mul);
         }
 
         float orbitDistance(const uint8_t *rdram, R5900Context *ctx)
@@ -554,6 +586,26 @@ namespace kamite
             const uint32_t camera = GPR_U32(ctx, 20);
             if (camera >= 0x100000u && camera < PS2_RDRAM_SIZE - 0x1000u)
                 hitbox_overlay::noteScreenMatrix(reinterpret_cast<const float *>(rdram + camera)); // any camera: the last built wins
+            // VR stereo (PS2X_VR_STEREO, docs/VR_ARCHITECTURE.md): the GS re-projects each eye from this camera. The
+            // player camera while it updates, any camera otherwise (the title, cutscenes).
+            static const bool s_vr = []() {
+                const char *v = std::getenv("PS2X_VR_STEREO");
+                return v && *v && std::strcmp(v, "0") != 0;
+            }();
+            if (s_vr && camera >= 0x100000u && camera < PS2_RDRAM_SIZE - 0x1000u &&
+                (camera == g_playerCamera.load(std::memory_order_relaxed) ||
+                 steadyMs() - g_playerCameraMs.load(std::memory_order_relaxed) > 100))
+            {
+                float vm[16];
+                std::memcpy(vm, rdram + camera, sizeof(vm));
+                char text[18 * 18];
+                int at = 0;
+                for (int i = 0; i < 16 && at < static_cast<int>(sizeof(text)) - 18; ++i)
+                    at += std::snprintf(text + at, sizeof(text) - at, "%.9g ", vm[i]);
+                const bool steered = (camera & PS2_RAM_MASK) == g_vrSteered;
+                std::snprintf(text + at, sizeof(text) - at, "%.9g %.9g", steered ? g_vrSteerYaw : 0.0f, steered ? g_vrSteerPitch : 0.0f);
+                GSPcsx2Backend::SetOption("vr_camera", text);
+            }
             if (camera != g_playerCamera.load(std::memory_order_relaxed))
                 return;
             const auto valid = [](uint32_t p) { return p >= 0x100000u && p < PS2_RDRAM_SIZE - 0x1000u; };
@@ -993,11 +1045,59 @@ namespace kamite
         // cCamera_update adds the camera's two shake channels to its angles as amplitude * sin(phase): for the player
         // camera while Gene is idle, the amplitudes are zero for the update and put back after it (the shake's own
         // course, its decay and length, stays the game's).
+        // VR: the look point (+0x200) put on the head's line from the eye (+0x210) for the update (see vrFull).
+        bool vrSteerLook(uint8_t *rdram, uint32_t camera, float saved[3])
+        {
+            float view[2];
+            if (!vrSteer() || !GSPcsx2Backend::GetVrView(view, 2))
+                return false;
+            float eye[3], look[3];
+            std::memcpy(eye, rdram + camera + 0x210u, sizeof(eye));
+            std::memcpy(look, rdram + camera + 0x200u, sizeof(look));
+            const float d[3] = {look[0] - eye[0], look[1] - eye[1], look[2] - eye[2]};
+            const float dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            const float flat = std::sqrt(d[0] * d[0] + d[2] * d[2]);
+            if (!(dist > 0.05f) || !(flat > 0.01f) || !std::isfinite(view[0] + view[1]))
+                return false;
+            // RotY as the GS has it (Stereo.cpp): x' = x cos a + z sin a, z' = -x sin a + z cos a.
+            const float c = std::cos(view[0]), s = std::sin(view[0]);
+            float dir[3];
+            float pitch = 0.0f;
+            if (vrLevel())
+            {
+                pitch = std::fmin(std::fmax(view[1], -1.4f), 1.4f);
+                const float bx = d[0] / flat, bz = d[2] / flat, cp = std::cos(pitch);
+                dir[0] = (bx * c + bz * s) * cp;
+                dir[1] = std::sin(pitch);
+                dir[2] = (-bx * s + bz * c) * cp;
+            }
+            else
+            {
+                dir[0] = (d[0] * c + d[2] * s) / dist;
+                dir[1] = d[1] / dist;
+                dir[2] = (-d[0] * s + d[2] * c) / dist;
+            }
+            std::memcpy(saved, look, sizeof(look));
+            const float steered[3] = {eye[0] + dir[0] * dist, eye[1] + dir[1] * dist, eye[2] + dir[2] * dist};
+            std::memcpy(rdram + camera + 0x200u, steered, sizeof(steered));
+            g_vrSteered = camera;
+            g_vrSteerYaw = view[0];
+            g_vrSteerPitch = pitch;
+            return true;
+        }
+
         void cameraUpdateSteady(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t camera = GPR_U32(ctx, 4) & PS2_RAM_MASK;
-            const bool still = camera != 0 && camera == (g_playerCamera.load(std::memory_order_relaxed) & PS2_RAM_MASK) &&
-                               camera + 0x280u <= PS2_RDRAM_SIZE && idlePlayer(rdram) != 0;
+            const bool player = camera != 0 && camera == (g_playerCamera.load(std::memory_order_relaxed) & PS2_RAM_MASK) &&
+                                camera + 0x280u <= PS2_RDRAM_SIZE;
+            // VR: the gameplay camera only, while its own logic runs (not in cutscenes); no shake (camera_shake off).
+            const bool vrPlayer = player && vrFull() && steadyMs() - g_playerCameraMs.load(std::memory_order_relaxed) <= 100;
+            float savedLook[3];
+            const bool steered = vrPlayer && vrSteerLook(rdram, camera, savedLook);
+            if (!steered)
+                g_vrSteered = 0;
+            const bool still = player && (idlePlayer(rdram) != 0 || (vrPlayer && !vrShake()));
             float amplitude[2] = {};
             if (still)
                 for (int i = 0; i < 2; ++i)
@@ -1009,6 +1109,9 @@ namespace kamite
             if (still)
                 for (int i = 0; i < 2; ++i)
                     std::memcpy(rdram + camera + kShakeChannels[i], &amplitude[i], 4);
+            if (steered)
+                std::memcpy(rdram + camera + 0x200u, savedLook, sizeof(savedLook));
+            g_vrSteered = 0;
         }
 
         // ---- Settings in GHR.ini ------------------------------------------------------------------------------
@@ -1342,6 +1445,10 @@ namespace kamite
                 loadExtras(ini);
         }
         g_mul = fovFactor();
+        if (vrFull())
+            KM_INFO(Game, "camera: VR: game fov " << vrFov() << " degrees (0: the game's own), head steering "
+                                                 << (vrSteer() ? "on" : "off") << ", level pitch " << (vrLevel() ? "on" : "off")
+                                                 << ", camera shake " << (vrShake() ? "on" : "off"));
         ps2xRegisterHostHook("km_radar_yaw", &radarYaw);
         ps2xRegisterHostHook("km_cam_matrix", &cameraMatrixReady);
         ps2xRegisterHostHook("km_cam_fade_called", &cameraFadeCalled);

@@ -173,7 +173,12 @@ target_include_directories(pcsx2_gs INTERFACE
 # --- our side: the host/VM functions the GS calls (phase 1: minimal) and the device test ---
 add_library(pcsx2gs_api INTERFACE)
 target_include_directories(pcsx2gs_api INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-add_library(pcsx2_gs_host STATIC compat/HostStubs.cpp compat/Pcsx2ConfigGS.cpp)
+add_library(pcsx2_gs_host STATIC compat/HostStubs.cpp compat/Pcsx2ConfigGS.cpp compat/Stereo.cpp compat/StereoXR.cpp)
+# VR (compat/StereoXR.cpp): the OpenXR headers only; the runtime's loader is opened at run time.
+target_include_directories(pcsx2_gs_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/compat" "${CMAKE_CURRENT_SOURCE_DIR}/../openxr/include")
+if(NOT WIN32)
+    target_link_libraries(pcsx2_gs_host PRIVATE ${CMAKE_DL_LIBS})
+endif()
 target_link_libraries(pcsx2_gs_host PRIVATE pcsx2_flags)
 target_link_libraries(pcsx2_gs_host PUBLIC pcsx2gs_api) # the menu types (pcsx2gs_host.h)
 if(WIN32)

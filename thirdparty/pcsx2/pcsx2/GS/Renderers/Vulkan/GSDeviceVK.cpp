@@ -9,6 +9,7 @@
 #include "GS/Renderers/Vulkan/VKBuilders.h"
 #include "GS/Renderers/Vulkan/VKShaderCache.h"
 #include "GS/Renderers/Vulkan/VKSwapChain.h"
+#include "StereoVK.h" // pcsx2gs (Kamite): VR, OpenXR makes the instance and device and shares the queue
 #include "GS/Renderers/Common/GSDevice.h"
 
 #include "BuildVersion.h"
@@ -25,8 +26,10 @@
 #include "imgui.h"
 
 #include <bit>
+#include <chrono>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <sstream>
 
 // Tweakables
@@ -191,7 +194,9 @@ VkInstance GSDeviceVK::CreateVulkanInstance(const WindowInfo& wi, OptionalExtens
 	}
 
 	VkInstance instance;
-	VkResult res = vkCreateInstance(&instance_create_info, nullptr, &instance);
+	const pcsx2gs::stereo::vk::Hooks* xr_hooks = pcsx2gs::stereo::vk::GetHooks(); // pcsx2gs (Kamite): VR
+	VkResult res = xr_hooks ? xr_hooks->create_instance(&instance_create_info, &instance) :
+	                          vkCreateInstance(&instance_create_info, nullptr, &instance);
 	if (res != VK_SUCCESS)
 	{
 		LOG_VULKAN_ERROR(res, "vkCreateInstance failed: ");
@@ -722,7 +727,9 @@ bool GSDeviceVK::CreateDevice(VkSurfaceKHR surface, bool enable_validation_layer
 			Vulkan::AddPointerToChain(&device_info, &timeline_semaphore_feature);
 	}
 
-	VkResult res = vkCreateDevice(m_physical_device, &device_info, nullptr, &m_device);
+	const pcsx2gs::stereo::vk::Hooks* xr_hooks = pcsx2gs::stereo::vk::GetHooks(); // pcsx2gs (Kamite): VR
+	VkResult res = xr_hooks ? xr_hooks->create_device(m_physical_device, &device_info, &m_device) :
+	                          vkCreateDevice(m_physical_device, &device_info, nullptr, &m_device);
 	if (res != VK_SUCCESS)
 	{
 		LOG_VULKAN_ERROR(res, "vkCreateDevice failed: ");
@@ -1186,11 +1193,15 @@ void GSDeviceVK::WaitForFenceCounter(u64 fence_counter)
 	}
 
 	pxAssert(index != m_current_frame);
+	const pcsx2gs::stereo::vk::Timed timed(pcsx2gs::stereo::vk::T::FenceSync); // pcsx2gs (Kamite): VR timing
 	WaitForCommandBufferCompletion(index);
 }
 
 void GSDeviceVK::WaitForGPUIdle()
 {
+	std::unique_lock<std::mutex> xr_queue; // pcsx2gs (Kamite): VR, the queue is shared with OpenXR (compat/StereoVK.h)
+	if (pcsx2gs::stereo::vk::QueueLockOn())
+		xr_queue = std::unique_lock<std::mutex>(pcsx2gs::stereo::vk::QueueMutex());
 	vkDeviceWaitIdle(m_device);
 }
 
@@ -1466,7 +1477,18 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		submit_info.pNext = &timeline_info;
 	}
 
-	res = vkQueueSubmit(m_graphics_queue, 1, &submit_info, resources.fence);
+	// pcsx2gs (Kamite): VR, the queue is shared with OpenXR's runtime (compat/StereoVK.h): held through the present.
+	std::unique_lock<std::mutex> xr_queue;
+	if (pcsx2gs::stereo::vk::QueueLockOn())
+	{
+		const auto xr_t0 = std::chrono::steady_clock::now();
+		xr_queue = std::unique_lock<std::mutex>(pcsx2gs::stereo::vk::QueueMutex());
+		pcsx2gs::stereo::vk::NoteQueueWait(std::chrono::duration<double>(std::chrono::steady_clock::now() - xr_t0).count());
+	}
+	{
+		const pcsx2gs::stereo::vk::Timed timed(pcsx2gs::stereo::vk::T::Submit); // pcsx2gs (Kamite): VR timing
+		res = vkQueueSubmit(m_graphics_queue, 1, &submit_info, resources.fence);
+	}
 	if (res != VK_SUCCESS)
 	{
 		LOG_VULKAN_ERROR(res, "vkQueueSubmit failed: ");
@@ -1496,7 +1518,10 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 
 		present_swap_chain->ResetImageAcquireResult();
 
-		res = vkQueuePresentKHR(m_present_queue, &present_info);
+		{
+			const pcsx2gs::stereo::vk::Timed timed(pcsx2gs::stereo::vk::T::Present); // pcsx2gs (Kamite): VR timing
+			res = vkQueuePresentKHR(m_present_queue, &present_info);
+		}
 		if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
 		{
 			// VK_ERROR_OUT_OF_DATE_KHR is not fatal, just means we need to recreate our swap chain.
@@ -1512,6 +1537,7 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		// Grab the next image as soon as possible, that way we spend less time blocked on the next
 		// submission. Don't care if it fails, we'll deal with that at the presentation call site.
 		// Credit to dxvk for the idea.
+		const pcsx2gs::stereo::vk::Timed timed(pcsx2gs::stereo::vk::T::Acquire); // pcsx2gs (Kamite): VR timing
 		present_swap_chain->AcquireNextImage();
 	}
 }
@@ -1540,7 +1566,10 @@ void GSDeviceVK::ActivateCommandBuffer(u32 index)
 
 	// Wait for the GPU to finish with all resources for this command buffer.
 	if (resources.fence_counter > m_completed_fence_counter)
+	{
+		const pcsx2gs::stereo::vk::Timed timed(pcsx2gs::stereo::vk::T::FenceRing); // pcsx2gs (Kamite): VR timing
 		WaitForCommandBufferCompletion(index);
+	}
 
 	// Reset fence to unsignaled before starting.
 	VkResult res = vkResetFences(m_device, 1, &resources.fence);
@@ -1617,6 +1646,7 @@ void GSDeviceVK::ExecuteCommandBuffer(WaitType wait_for_completion)
 			while (vkGetFenceStatus(m_device, m_frame_resources[current_frame].fence) == VK_NOT_READY)
 				ShortSpin();
 		}
+		const pcsx2gs::stereo::vk::Timed timed(pcsx2gs::stereo::vk::T::FenceSync); // pcsx2gs (Kamite): VR timing
 		WaitForCommandBufferCompletion(current_frame);
 	}
 
@@ -2519,6 +2549,15 @@ GSDevice::PresentResult GSDeviceVK::BeginPresent(bool frame_skip)
 	if (frame_skip)
 		return PresentResult::FrameSkipped;
 
+	// pcsx2gs (Kamite): VR, while the headset shows the eyes the flat window isn't presented (compat/StereoVK.h): the
+	// field's work goes to the GPU as if surfaceless.
+	if (pcsx2gs::stereo::vk::SkipFlatPresent())
+	{
+		ExecuteCommandBuffer(false);
+		pcsx2gs::stereo::vk::NoteSkippedPresentGpu(GetAndResetAccumulatedGPUTime());
+		return PresentResult::FrameSkipped;
+	}
+
 	// If we're running surfaceless, kick the command buffer so we don't run out of descriptors.
 	if (!m_swap_chain)
 	{
@@ -2534,7 +2573,9 @@ GSDevice::PresentResult GSDeviceVK::BeginPresent(bool frame_skip)
 		vkCmdEndQuery(m_current_command_buffer, m_pipeline_statistics_query_pool, m_current_frame);
 	}
 
+	std::optional<pcsx2gs::stereo::vk::Timed> acquire_timed(std::in_place, pcsx2gs::stereo::vk::T::Acquire); // pcsx2gs (Kamite): VR timing
 	VkResult res = m_resize_requested ? VK_ERROR_OUT_OF_DATE_KHR : m_swap_chain->AcquireNextImage();
+	acquire_timed.reset();
 	if (res != VK_SUCCESS)
 	{
 		m_swap_chain->ReleaseCurrentImage();
@@ -2768,6 +2809,13 @@ bool GSDeviceVK::CreateDeviceAndSwapChain()
 	{
 		INFO_LOG("{} GPU requested, using first ({})", is_default_gpu ? "Default" : "No", gpus[0].second.name);
 		m_physical_device = gpus[0].first;
+	}
+
+	// pcsx2gs (Kamite): VR, the GPU the headset runs on.
+	if (const pcsx2gs::stereo::vk::Hooks* xr_hooks = pcsx2gs::stereo::vk::GetHooks())
+	{
+		if (const VkPhysicalDevice xr_physical = xr_hooks->physical_device(m_instance))
+			m_physical_device = xr_physical;
 	}
 
 	// Read device physical memory properties, we need it for allocating buffers

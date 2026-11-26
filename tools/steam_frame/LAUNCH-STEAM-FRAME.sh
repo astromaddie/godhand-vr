@@ -14,6 +14,10 @@ if [ -f "$state/diag.env" ]; then
     . "$state/diag.env"
     rm -f "$state/diag.env"
 fi
+# The VR title (GodHandFrameVR, the same package): stereo on unless diag.env said otherwise.
+case "$(basename "$here")" in
+*VR) : "${PS2X_VR_STEREO:=1}"; export PS2X_VR_STEREO ;;
+esac
 set --
 [ -e "$state/disc.iso" ] && set -- --iso "$state/disc.iso"
 cd "$here" || exit 1

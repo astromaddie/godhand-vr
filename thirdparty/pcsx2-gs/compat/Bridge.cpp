@@ -8,6 +8,8 @@
 #include "Config.h"
 #include "GS/GS.h"
 #include "GS/Renderers/Common/GSRenderer.h"
+#include "Stereo.h" // VR stereo: the field replay for the second eye
+#include "StereoTiming.h"
 #include "VKDxgiPresent.h" // before DX11, as GS.cpp: g_vkDxgiPresent, the DXGI swap chain under Vulkan
 #ifdef _WIN32
 #include "GS/Renderers/DX11/GSDevice11.h"
@@ -16,6 +18,7 @@
 #include "GS/Renderers/HW/GSTextureCache.h" // g_texture_cache (DllMain)
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -517,6 +520,7 @@ namespace
         const GSVSyncMode vsync = params->vsync == 1u ? GSVSyncMode::FIFO
                                   : params->vsync == 2u ? GSVSyncMode::Mailbox
                                                         : GSVSyncMode::Disabled;
+        pcsx2gs::stereo::xr::BeforeDevice(); // VR: OpenXR makes the Vulkan instance and device (StereoXR.cpp)
         bool opened = GSopen(options, options.Renderer, g_regs, vsync, false);
 #ifdef _WIN32
         if (!opened && options.Renderer == GSRendererType::VK)
@@ -531,9 +535,11 @@ namespace
         if (!opened)
         {
             std::fprintf(stderr, "[pcsx2-gs] GSopen failed\n");
+            pcsx2gs::stereo::xr::Stop();
             return 0;
         }
         g_open = true;
+        pcsx2gs::stereo::xr::AfterOpen();
         int w = 0, h = 0;
         GSgetInternalResolution(&w, &h);
         std::fprintf(stderr, "[pcsx2-gs] %s, scale %.0f (%dx%d), window %ux%u, options: %s\n",
@@ -611,6 +617,8 @@ namespace
         const HostFpuMode fpu;
         if (!g_open)
             return;
+        pcsx2gs::stereo::Drop();
+        pcsx2gs::stereo::xr::Stop();
         GSclose();
         g_open = false;
     }
@@ -619,7 +627,10 @@ namespace
     {
         const HostFpuMode fpu;
         if (g_open && data && qwc)
+        {
+            pcsx2gs::stereo::Record(data, qwc);
             GSgifTransfer(data, qwc);
+        }
     }
 
     // PS2X_PRESENT_STATS=<file>: after each present, the swap chain's frame statistics (which present is on screen
@@ -660,6 +671,7 @@ namespace
         const HostFpuMode fpu;
         if (!g_open || !regs)
             return;
+        const pcsx2gs::stereo::vk::Timed fieldTimed(pcsx2gs::stereo::vk::T::Field); // VR timing
         for (u32 i = 0; i < 15u; ++i)
             std::memcpy(g_regs + i * 0x10u, &regs->regset1[i], 8);
         std::memcpy(g_regs + 0x1000, &regs->csr, 8);
@@ -702,7 +714,55 @@ namespace
             }
         }
         ApplyLiveOptions();
-        GSvsync((regs->csr & 0x2000u) ? 0u : 1u, true);
+        if (pcsx2gs::stereo::On())
+        {
+            pcsx2gs::stereo::FieldEnd();
+            // Once every 300 fields: the stereo counters, for runs nobody watches.
+            static uint64_t s_lastFields = 0;
+            const pcsx2gs::stereo::Stats s = pcsx2gs::stereo::GetStats();
+            if (s.fields - s_lastFields >= 300u)
+            {
+                s_lastFields = s.fields;
+                std::fprintf(stderr, "[pcsx2-gs] stereo: fields %llu replayed %llu skipped %llu, draws world %llu hud %llu flat %llu, "
+                             "dropped %llu, copies %llu, replay %.2f ms per replayed field, camera mid-field %llu\n",
+                             (unsigned long long)s.fields, (unsigned long long)s.replayed, (unsigned long long)s.skipped,
+                             (unsigned long long)s.draws_world, (unsigned long long)s.draws_hud, (unsigned long long)s.draws_flat,
+                             (unsigned long long)s.tris_dropped, (unsigned long long)s.copies,
+                             s.replayed ? s.replay_ms / (double)s.replayed : 0.0, (unsigned long long)s.camera_mid_field);
+            }
+            // The headset's line (settings-standard.md 8), every 10 s: eye frames a second, missed display frames,
+            // frames with a layer, fresh pairs shown, xrWaitFrame's wait, the eye fence wait and the eye thread's CPU
+            // per frame, the GS thread's time copying eyes into the swapchains (over the 10 s), PCSX2's GPU time per
+            // present (one a field: both eyes' draws and the copies), eye size and the display's period.
+            static auto s_lastPerf = std::chrono::steady_clock::now();
+            static uint64_t s_gpuPresents = 0;
+            static double s_gpuMs = 0;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - s_lastPerf >= std::chrono::seconds(10))
+            {
+                s_lastPerf = now;
+                pcsx2gs::stereo::xr::Perf p;
+                const pcsx2gs::stereo::Stats st = pcsx2gs::stereo::GetStats();
+                const double gpu = st.gpu_presents > s_gpuPresents ? (st.gpu_ms - s_gpuMs) / (double)(st.gpu_presents - s_gpuPresents) : 0.0;
+                s_gpuPresents = st.gpu_presents;
+                s_gpuMs = st.gpu_ms;
+                if (pcsx2gs::stereo::xr::TakePerf(p))
+                    std::fprintf(stderr, "[vr-perf] fps=%.1f missed=%llu layers=%llu fresh=%llu wait=%.2fms gpu_wait=%.2fms cpu=%.2fms "
+                                 "copy=%.2fms/10s gpu=%.2fms/present hold=%.2f/%.2fms q_wait=%.1fms eye=%ux%u period=%.2fms state=%d render=%d paced=%llu standin_gpu=%.2fms\n",
+                                 p.fps, (unsigned long long)p.missed, (unsigned long long)p.submitted, (unsigned long long)p.fresh,
+                                 p.wait_ms, p.gpu_wait_ms, p.cpu_ms, p.copy_ms, gpu, p.hold_ms, p.hold_max_ms, p.queue_wait_ms, p.eye_w, p.eye_h, p.period_ms, p.state,
+                                 (int)p.should_render, (unsigned long long)p.paced, p.standin_gpu_ms);
+                else
+                    std::fprintf(stderr, "[vr-perf] no headset; gpu=%.2fms/present\n", gpu);
+            }
+        }
+        {
+            const pcsx2gs::stereo::vk::Timed timed(pcsx2gs::stereo::vk::T::Vsync); // VR timing
+            GSvsync((regs->csr & 0x2000u) ? 0u : 1u, true);
+        }
+        pcsx2gs::stereo::xr::AfterPresent();
+        if (pcsx2gs::stereo::On() || pcsx2gs::stereo::vk::g_timing.load(std::memory_order_relaxed))
+            pcsx2gs::stereo::xr::TimingTick(pcsx2gs::stereo::On());
         WritePresentStats();
     }
 
@@ -710,7 +770,10 @@ namespace
     {
         const HostFpuMode fpu;
         if (g_open)
+        {
+            pcsx2gs::stereo::Drop();
             GSreset(false);
+        }
     }
 
     void ReadFifo(uint8_t *dst, uint32_t qwc)
@@ -748,6 +811,7 @@ namespace
         const HostFpuMode fpu;
         if (!g_open || !data || !g_gs_renderer)
             return;
+        pcsx2gs::stereo::Drop();
         g_gs_renderer->Reset(true);
         std::memcpy(g_gs_renderer->m_mem.m_vm8, data, std::min<size_t>(size, g_gs_renderer->m_mem.m_vmsize));
     }
@@ -965,6 +1029,61 @@ PCSX2GS_EXPORT void pcsx2gs_set_option(const char *key, const char *value)
         pcsx2gs::g_seeThroughOn.store(on, std::memory_order_relaxed);
         return;
     }
+    if (std::strcmp(key, "vr_camera") == 0) // VR stereo: the game camera's world-to-screen matrix, 16 floats
+    {
+        float m[16];
+        const char *at = value;
+        for (int i = 0; i < 16; i++)
+        {
+            char *end = nullptr;
+            m[i] = std::strtof(at, &end);
+            if (end == at || !std::isfinite(m[i]))
+                return;
+            at = end;
+        }
+        // camera.cpp's turn toward the head, when it sent one (yaw, pitch)
+        float steer[2] = {0.0f, 0.0f};
+        for (int i = 0; i < 2; i++)
+        {
+            char *end = nullptr;
+            const float v = std::strtof(at, &end);
+            if (end == at || !std::isfinite(v))
+                break;
+            steer[i] = v;
+            at = end;
+        }
+        pcsx2gs::stereo::SetCamera(m, steer[0], steer[1]);
+        return;
+    }
+    if (std::strcmp(key, "vr_settings") == 0) // VR: GHR.ini [VR], "key=value key=value"
+    {
+        pcsx2gs::stereo::Settings s = pcsx2gs::stereo::GetSettings();
+        const std::string text = value ? value : "";
+        size_t at = 0;
+        while (at < text.size())
+        {
+            const size_t end = std::min(text.find(' ', at), text.size());
+            const std::string item = text.substr(at, end - at);
+            at = end + 1;
+            const size_t eq = item.find('=');
+            if (eq == std::string::npos)
+                continue;
+            const std::string k = item.substr(0, eq);
+            const float v = std::strtof(item.c_str() + eq + 1, nullptr);
+            if (!std::isfinite(v))
+                continue;
+            if (k == "world_scale") s.world_scale = std::clamp(v, 0.1f, 10.0f);
+            else if (k == "head_translation") s.head_translation = std::clamp(v, 0.0f, 2.0f);
+            else if (k == "hud_distance") s.hud_distance = std::clamp(v, 0.3f, 10.0f);
+            else if (k == "hud_fov") s.hud_fov = std::clamp(v, 10.0f, 120.0f);
+            else if (k == "level_pitch") s.level_pitch = v != 0.0f;
+            else if (k == "head_steer") s.head_steer = v != 0.0f;
+        }
+        pcsx2gs::stereo::SetSettings(s);
+        std::fprintf(stderr, "[vr] settings: world_scale %.2f head_translation %.2f hud_distance %.2f hud_fov %.0f level_pitch %d head_steer %d\n",
+                     s.world_scale, s.head_translation, s.hud_distance, s.hud_fov, (int)s.level_pitch, (int)s.head_steer);
+        return;
+    }
     if (std::strcmp(key, "texture_add") == 0)
     {
         std::lock_guard<std::mutex> lock(pcsx2gs::g_textureAddMutex);
@@ -1030,6 +1149,18 @@ PCSX2GS_EXPORT void pcsx2gs_set_option(const char *key, const char *value)
 }
 
 // Lines drawn over the image at each present (pcsx2gs_host.h SetOverlay): the port's hitbox overlay. Any thread.
+// VR: where the head looks relative to the game camera's heading (yaw, pitch, radians), for the game to turn its camera
+// there. 0 without a headset (or with stereo off).
+PCSX2GS_EXPORT int pcsx2gs_vr_view(float *values, uint32_t count)
+{
+    float yaw = 0.0f, pitch = 0.0f;
+    if (!values || count < 2 || !pcsx2gs::stereo::On() || !pcsx2gs::stereo::Steer(yaw, pitch))
+        return 0;
+    values[0] = yaw;
+    values[1] = pitch;
+    return 1;
+}
+
 PCSX2GS_EXPORT void pcsx2gs_set_overlay(const float *lines, const uint32_t *colors, uint32_t count)
 {
     pcsx2gs::SetOverlay(lines, colors, count);

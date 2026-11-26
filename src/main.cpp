@@ -446,6 +446,15 @@ namespace
         {"video", "hudlayout", "KAMITE_HUD"},
         {"video", "menulayout", "KAMITE_MENUS"},
         {"video", "fieldofview", "KAMITE_FOV"},
+        // VR (GodHandFrameVR; docs/VR_ARCHITECTURE.md, the cross-port key names): read by the camera hooks and the GS.
+        {"vr", "world_scale", "PS2X_VR_WORLD_SCALE"},
+        {"vr", "head_translation", "PS2X_VR_HEAD_TRANSLATION"},
+        {"vr", "hud_distance", "PS2X_VR_HUD_DISTANCE"},
+        {"vr", "hud_fov", "PS2X_VR_HUD_FOV"},
+        {"vr", "level_pitch", "PS2X_VR_LEVEL_PITCH"},
+        {"vr", "camera_shake", "PS2X_VR_CAMERA_SHAKE"},
+        {"vr", "game_fov", "PS2X_VR_GAME_FOV"},
+        {"vr", "head_steer", "PS2X_VR_HEAD_STEER"},
         {"video", "fightfieldofview", "KAMITE_FIGHT_FOV"},
         {"video", "cameradistance", "KAMITE_CAMERA_DISTANCE"}, // before CameraZoomOut (Oct 30): 100 - zoom out
         {"video", "camerazoomout", "KAMITE_CAMERA_ZOOM_OUT"},

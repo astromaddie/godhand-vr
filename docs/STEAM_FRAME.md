@@ -125,6 +125,61 @@ I didn't compare against a PC run this round.
   frame (the replay cases in `tools/fps60` would do it).
 - The rest of the game, saves across a reinstall, and the 60 FPS option.
 
+## VR (stage 2, started 2026-11-26)
+
+The design and its numbers are in `docs/VR_ARCHITECTURE.md`. In short: each field's GIF stream goes through the GS
+twice, once per eye, and every world vertex is re-projected for that eye from its X, Y and Q before the GS sees it.
+`PS2X_VR_STEREO` turns it on (off by default, so `GodHandFrame` and the PC build draw exactly as before).
+
+The VR title is the same package installed as `GodHandFrameVR` (the launcher turns stereo on from the folder's name).
+Its play folder is `~/.local/share/GodHandFrameVR` with a link to the flat title's disc image, not a copy:
+
+```sh
+FRAME_TITLE=GodHandFrameVR FRAME_SESSION=... tools/steam_frame/frame.sh install ~/build/ghr-frame/package/GodHandFrame
+FRAME_TITLE=GodHandFrameVR tools/steam_frame/frame.sh disc-link
+```
+
+The virtual pad didn't reach the game from the new shortcut in my runs (the keyboard did), so check Steam Input's
+setting for that shortcut before trusting `frame.sh pad` there.
+
+### Round 2 (2026-11-26): the headset
+
+- `GodHandFrameVR` is a real OpenXR app now. The runtime makes PCSX2's Vulkan instance and device, the GS copies each
+  field's two eye pictures into 2160x2160 swapchains, and an eye thread paced by `xrWaitFrame` submits them with the
+  poses they were drawn for. The details are in `docs/VR_ARCHITECTURE.md`.
+- `build.sh` builds Khronos' OpenXR loader (SDK 1.1.63, pinned) with the same zig toolchain and puts it in the package
+  as `lib/libopenxr_loader.so.1`. The Steam Linux Runtime container doesn't have one on the library path, which is
+  why other ports on the Frame ship their own too. Only the VR title opens it.
+- The player camera turns where your head looks and draws 120 degrees tall, so the eyes are full of game instead of
+  black. GHR.ini `[VR]` has the settings (`world_scale`, `hud_distance`, `level_pitch` and the rest).
+- Fixed: the teal blobs and corner wedges (the game's fog pass painting what the world didn't cover, and dust
+  billboards placed 1 m from the camera), the boot logos, title and Dolby screen coming out as tilted planes (they're
+  drawn with Q = 1 and were taken for world), and the fields skipped with a transfer mid-flight (0 in about 62,000
+  now).
+- Not fixed: with the headset loop on, the Stage 1 fight ran at 70 to 80% speed in my forced-render runs, while the
+  same build without it held 100%. The busy numbers are all low, so I haven't found where the GS thread waits yet.
+- Scripted input into the fight with the keyboard: Escape at the title, Space for New Game, Space for Normal once its
+  menu is up (it takes about 12 s), then one Escape and Space to skip the intro. A second Escape lands in the pause
+  menu, which is what sent the earlier runs into the Techniques screen.
+
+### Round 3 (2026-11-26): full speed with the headset
+
+- The fight runs at 30 FPS, 60 fields and 100% with the OpenXR loop on now (was 70% on average). Per-call timing on
+  the GS thread (`[vr-gs]`) showed the wait: the flat window's FIFO present. With SteamVR's compositor running,
+  acquiring the next window image waited out whole display intervals, up to 33 ms, and took 75% of the GS thread's
+  time. The OpenXR swapchain calls were a few ms per 10 s, so it wasn't the swapchain. While the headset shows the
+  eyes the flat window isn't presented any more (`PS2X_VR_MIRROR=1` brings it back).
+- `PS2X_VR_FORCE_HZ=90` paces the eye thread at 90 Hz in forced standby with a stand-in for the compositor's copies.
+  The fight held 99.9% with it, and 99.8% with the queue lock held 4 ms longer a frame. Numbers and what the stand-in
+  doesn't cover are in `docs/VR_ARCHITECTURE.md`.
+- The HUD plane is 60 degrees tall by default now (`hud_fov`, was 40), so the life gauge and the radar sit out toward
+  the corners instead of crowding Gene.
+- The billboard depth fit is the same in both eyes now and leaves clipped vertices out. It didn't fix the teal blob
+  under Gene, which turned out to be a draw reading memory inside the depth target. That and the pause menu's teal
+  background are still open (VR_ARCHITECTURE.md, Known defects).
+- The scripted route that works from the VR title: Escape about 22 s after launch, then Space every 3 s six times,
+  then `w`/`d`/`s`/`a` with Space to fight. The longer waits I tried first sat on the title.
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws
