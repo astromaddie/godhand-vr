@@ -127,6 +127,19 @@ namespace pcsx2gs::stereo
 	int DrawingEye();     // GS thread: 0 while the live (left) pass draws, 1 during the right eye's replay
 	bool LogFieldNow();   // GS thread: this field's left pass is draw-logged (PS2X_VR_DRAWLOG)
 
+	// Foveation (GHR.ini [VR] foveation, PS2X_VR_FOVEATION): 0 off; 1 shades each eye's picture no coarser anywhere
+	// than its middle's angular density; 2 (the default) lets it fall to half that past 30 to 50 degrees off the eye's
+	// axis; 3 to a quarter past 25 to 50 degrees. GSDeviceVK applies it to the world pass with a fragment density map.
+	int Foveation();
+	// GS thread, for the draw PrepareDraw just looked at: it's part of the eye's own picture (the world, billboards,
+	// the post passes and full-screen draws into the scene buffer). False for the HUD and text, other targets and
+	// cinema fields, which keep full density.
+	bool FoveateDraw();
+	// GS thread: an eye's planar projection for the density map: its fov tangents (left, right, up, down) and where they
+	// land in the frame's GS pixels (the last world draw's scissor middle and half size: pcx - hw at tan left, pcy - hh at tan up).
+	// False until there's a world draw, and outside full stereo.
+	bool FoveaFrame(int eye, float tan[4], float proj[4]);
+
 	// Counters for the log line (any thread).
 	struct Stats
 	{

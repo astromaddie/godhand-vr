@@ -460,6 +460,7 @@ namespace
         {"vr", "cinema_width", "PS2X_VR_CINEMA_WIDTH"},
         {"vr", "cinema_aspect", "PS2X_VR_CINEMA_ASPECT"},
         {"vr", "game_cameras", "PS2X_VR_GAME_CAMERAS"},
+        {"vr", "foveation", "PS2X_VR_FOVEATION"},
         {"video", "fightfieldofview", "KAMITE_FIGHT_FOV"},
         {"video", "cameradistance", "KAMITE_CAMERA_DISTANCE"}, // before CameraZoomOut (Oct 30): 100 - zoom out
         {"video", "camerazoomout", "KAMITE_CAMERA_ZOOM_OUT"},
@@ -1002,6 +1003,15 @@ int main(int argc, char *argv[])
     if (!migrationNote.empty())
         settingNotes.insert(settingNotes.begin(), migrationNote);
     kamite::setCameraIniPath(exeDir / "GHR.ini"); // the F2 menu's Camera tab saves there
+#if !defined(_WIN32)
+    // VR foveation (PS2X_VR_FOVEATION, on unless 0): the GS shades its own eye pictures with a density map, so Valve's
+    // FDM injection layer stays out (Vulkan allows one density map per pass). Before the OpenXR runtime loads.
+    {
+        const char *fov = std::getenv("PS2X_VR_FOVEATION");
+        if (!fov || !*fov || std::atoi(fov) > 0)
+            setDefaultEnv("DISABLE_VULKAN_FDM_INJECTION_LAYER", "1");
+    }
+#endif
     if (writeSettingsOnly)
         return kExitOk;
     if (prepare)

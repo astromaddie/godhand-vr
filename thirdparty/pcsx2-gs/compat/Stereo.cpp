@@ -129,6 +129,8 @@ namespace pcsx2gs::stereo
 		EyePose g_used[2] = {};        // the poses this field's eyes are drawn with (shown with them)
 		uint32_t g_fieldCamera = 0;    // the camera serial the field started with
 		int g_frameRect[4] = {0, 0, 0, 0}; // the scene's scissor (GS pixels) in the last world draw
+		bool g_fovDraw = false; // the draw PrepareDraw last saw is part of an eye's own picture (FoveateDraw)
+		struct { bool valid = false; double pcx = 0, pcy = 0, hw = 0, hh = 0; } g_fovProj; // the last world draw's projection, kept across fields (FoveaFrame)
 		// PS2X_VR_DRAWLOG=<n>: every draw of every n-th replayed field (the left eye's pass) and the rule it got (stderr).
 		uint32_t g_drawLogField = 0;
 		bool g_drawLog = false;
@@ -1324,6 +1326,7 @@ namespace pcsx2gs::stereo
 	void PrepareDraw(DrawCtx& d)
 	{
 		g_note[0] = 0;
+		g_fovDraw = false;
 		Touch(d.frame_fbp << 5, d.frame_fbw, GSTextureCache::RenderTarget);
 		if (!d.zbuf_zmsk)
 			Touch(d.zbuf_zbp << 5, d.frame_fbw, GSTextureCache::DepthStencil);
@@ -1422,11 +1425,17 @@ namespace pcsx2gs::stereo
 			LogDraw(d, unitQ ? "billboard" : "world");
 			if (!g_cam.valid)
 				return;
+			g_fovDraw = !g_fieldCinema;
 			g_stats.draws_world++;
 			if (!unitQ)
 			{
 				g_passWorld++;
 				g_lastProj = Proj{true, pcx, pcy, hw, hh};
+				g_fovProj.valid = true;
+				g_fovProj.pcx = pcx - d.ofx / 16.0; // frame pixels: the scissor's middle
+				g_fovProj.pcy = pcy - d.ofy / 16.0;
+				g_fovProj.hw = hw;
+				g_fovProj.hh = hh;
 				g_frameRect[0] = d.scax0;
 				g_frameRect[1] = d.scay0;
 				g_frameRect[2] = d.scax1 + 1;
@@ -1520,6 +1529,7 @@ namespace pcsx2gs::stereo
 			{
 				g_stats.draws_flat++;
 				LogDraw(d, "reads-picture");
+				g_fovDraw = !g_fieldCinema;
 				return;
 			}
 			if (!d.tme)
@@ -1528,6 +1538,7 @@ namespace pcsx2gs::stereo
 				{
 					g_stats.draws_flat++;
 					LogDraw(d, "full-screen");
+					g_fovDraw = !g_fieldCinema;
 					// A target's clear (its first draw this pass, no blending, alpha 0): opaque black in the eyes. On the PS2
 					// the world or a full-screen picture covers every pixel after it; in an eye it doesn't (outside the
 					// game camera's view, round a menu on the HUD plane, round the cinema screen), and those pixels
@@ -1806,6 +1817,46 @@ namespace pcsx2gs::stereo
 	GSTexture* EyeTexture(int eye) { return (eye == 0 || eye == 1) ? g_eyeTex[eye] : nullptr; }
 	uint32_t EyeSerial() { return g_serial.load(std::memory_order_relaxed); }
 	int DrawingEye() { return g_eye; }
+
+	int Foveation()
+	{
+		static const int level = []() {
+			const char* v = std::getenv("PS2X_VR_FOVEATION");
+			if (!v || !*v)
+				return 2; // the default (round 13's image check: level 3 coarsened the fighters' legs)
+			return std::clamp(std::atoi(v), 0, 3);
+		}();
+		return level;
+	}
+
+	bool FoveateDraw()
+	{
+		// PS2X_VR_FOVEATION_EYES=left or right (tests): one eye only, so the other is the check picture (with
+		// PS2X_VR_STEREO=identity both eyes draw the same view).
+		static const int eyes = []() {
+			const char* v = std::getenv("PS2X_VR_FOVEATION_EYES");
+			return (v && v[0] == 'l') ? 1 : (v && v[0] == 'r') ? 2 : 3;
+		}();
+		return g_fovDraw && (eyes & (1 << g_eye)) != 0;
+	}
+
+	bool FoveaFrame(int eye, float tan[4], float proj[4])
+	{
+		// The eye's tangents as the layer shows the picture (identity mode stretches the game's own picture over them).
+		const EyePose& p = g_used[eye & 1];
+		if (g_mode.load(std::memory_order_relaxed) == Off || !g_fovProj.valid || !(g_fovProj.hw > 0) || !(g_fovProj.hh > 0) ||
+			!(p.tan_right > p.tan_left) || !(p.tan_up > p.tan_down))
+			return false;
+		tan[0] = p.tan_left;
+		tan[1] = p.tan_right;
+		tan[2] = p.tan_up;
+		tan[3] = p.tan_down;
+		proj[0] = static_cast<float>(g_fovProj.pcx);
+		proj[1] = static_cast<float>(g_fovProj.pcy);
+		proj[2] = static_cast<float>(g_fovProj.hw);
+		proj[3] = static_cast<float>(g_fovProj.hh);
+		return true;
+	}
 	bool LogFieldNow() { return g_drawLog && g_eye == 0; }
 
 	Stats GetStats()

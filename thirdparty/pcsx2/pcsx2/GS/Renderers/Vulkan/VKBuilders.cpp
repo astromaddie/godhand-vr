@@ -255,6 +255,13 @@ VkRenderPass Vulkan::RenderPassBuilder::Create(VkDevice device)
 	pass_info.dependencyCount = m_num_subpass_dependencies;
 	pass_info.pDependencies = m_subpass_dependency.data();
 
+	VkRenderPassFragmentDensityMapCreateInfoEXT fdm_info = {VK_STRUCTURE_TYPE_RENDER_PASS_FRAGMENT_DENSITY_MAP_CREATE_INFO_EXT};
+	if (m_fdm_attachment != VK_ATTACHMENT_UNUSED)
+	{
+		fdm_info.fragmentDensityMapAttachment = {m_fdm_attachment, VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT};
+		pass_info.pNext = &fdm_info;
+	}
+
 	VkRenderPass pass;
 	const VkResult res = vkCreateRenderPass(device, &pass_info, nullptr, &pass);
 	if (res != VK_SUCCESS)
@@ -265,8 +272,25 @@ VkRenderPass Vulkan::RenderPassBuilder::Create(VkDevice device)
 	return pass;
 }
 
+void Vulkan::RenderPassBuilder::AddFragmentDensityMapAttachment()
+{
+	pxAssert(m_num_attachments < MAX_ALL_ATTACHMENTS);
+	VkAttachmentDescription& ad = m_attachments[m_num_attachments];
+	ad = {};
+	ad.format = VK_FORMAT_R8G8_UNORM;
+	ad.samples = VK_SAMPLE_COUNT_1_BIT;
+	ad.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	ad.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	ad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	ad.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	ad.initialLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+	ad.finalLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+	m_fdm_attachment = m_num_attachments++;
+}
+
 void Vulkan::RenderPassBuilder::Clear()
 {
+	m_fdm_attachment = VK_ATTACHMENT_UNUSED;
 	m_color_reference = {};
 	m_num_color_attachments = 0;
 
