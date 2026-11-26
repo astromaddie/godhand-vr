@@ -674,6 +674,19 @@ namespace kamite::debug_tools
         std::memcpy(&g_room, rdram + GameWork::address(GameWork::kRoom), 2);
         // A frame step is one game frame: the game's vblanks per frame (2 at 30 fps, 1 at 60).
         ps2x::timecontrol::setStepVblanks(rdram[GameWork::address(GameWork::kVblankDivider)] == 1u ? 1u : 2u);
+        // KAMITE_CHEATS="god=1 ...": the F2 switches from the start, for scripted runs (the case replay's text; + works
+        // for a space).
+        static const bool envCheats = []() {
+            const char *text = std::getenv("KAMITE_CHEATS");
+            if (text && *text)
+            {
+                std::string words = text;
+                std::replace(words.begin(), words.end(), '+', ' ');
+                applyCheatState(words);
+            }
+            return text && *text;
+        }();
+        (void)envCheats;
         // Cheats.
         if (g_godMode.load(std::memory_order_relaxed))
         {
@@ -726,6 +739,37 @@ namespace kamite::debug_tools
         const int request = g_request.exchange(-1);
         if (request >= 0 && request < static_cast<int>(g_points.size()) && ctx && runtime)
             jump(rdram, ctx, runtime, g_points[static_cast<size_t>(request)], true);
+        // KAMITE_ROOM_JUMP=<room hex>:<point>[:<frames>] (scripted runs, e.g. 104:0 for Elvis's room): the same jump,
+        // once, after Gene has been in play for <frames> frames in a row (default 300).
+        {
+            static int envPoint = []() {
+                const char *text = std::getenv("KAMITE_ROOM_JUMP");
+                unsigned room = 0, index = 0;
+                if (!text || std::sscanf(text, "%x:%u", &room, &index) != 2)
+                    return -1;
+                for (size_t i = 0; i < g_points.size(); ++i)
+                    if (g_points[i].room == room && g_points[i].index == index)
+                        return static_cast<int>(i);
+                KM_INFO(Game, "KAMITE_ROOM_JUMP: no jump point " << text);
+                return -1;
+            }();
+            static const int envFrames = []() {
+                const char *text = std::getenv("KAMITE_ROOM_JUMP");
+                unsigned room = 0, index = 0;
+                int frames = 300;
+                if (text)
+                    std::sscanf(text, "%x:%u:%d", &room, &index, &frames);
+                return frames;
+            }();
+            static int inPlay = 0;
+            if (envPoint >= 0 && ctx && runtime)
+            {
+                std::string why;
+                inPlay = canJump(rdram, why) ? inPlay + 1 : 0;
+                if (inPlay >= envFrames && jump(rdram, ctx, runtime, g_points[static_cast<size_t>(envPoint)], true))
+                    envPoint = -1;
+            }
+        }
         if (g_resetFrames > 0 && --g_resetFrames == 0)
             g_resetRoom = 0xFFFFFFFFu;
     }

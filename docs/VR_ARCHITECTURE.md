@@ -53,7 +53,7 @@ Per-draw rules, decided in `GSState::FlushPrim` before the GS looks at the verti
 | STQ triangles with Q = 1 on every vertex, depth writes off, Z giving 0.2 to 400 m | Billboards (dust, smoke, light streaks, the shadow blobs under the fighters). Their depth comes from Z through a least-squares fit of Z against Q over the field's world draws so far (only vertices in front of the camera: clipped triangles carry negative Q and Z near 2^24), then they're re-projected like the world. Both eyes' passes build the fit from the same original vertices in the same order, so a billboard gets the same depth in both eyes; until a field has 24 world vertices the last field's fit stands in. Vertices the game's clipper threw away (Z near 0, X and Y around -1800: the blob shadow of a fighter close to the camera) are dropped with their triangles and the rest of the draw stays a billboard. Before, one such vertex sent the whole shadow to the 2D rule, where it stayed at the game's screen spot |
 | STQ triangles with Q = 1 otherwise (the HUD writes depth; the boot logos and the title come before any world) | 2D, below |
 | Anything drawn into a target that isn't a display buffer (shadow maps, the fixed-camera passes, blur buffers) | Unchanged, identical in both eyes |
-| 2D draws sampling a buffer drawn this field or a display buffer (depth of field, bloom, copies) | Unchanged: they work on that eye's own picture |
+| 2D draws sampling a buffer drawn this field or a display buffer (depth of field, bloom, copies) | Unchanged: they work on that eye's own picture. Except a sprite smaller than the screen whose texture is only on narrow pages (128 pixels wide or less, never the display): the game draws its font and icon pages into 0x3900..0x3B00, so that's text. It goes on the HUD plane with the rest. Before round 7 the map screen's NEXT line after a room change stayed at the flat screen spot, outside the menu |
 | Full-screen 2D draws (fades, clears) | Unchanged, except a target's clear (its first full-screen draw of the pass, no blending, alpha 0), which becomes black with alpha 0x80. Each field opens with a clear in the fog teal; on the PS2 the world or a full-screen picture covers every pixel after it, in an eye it doesn't (outside the game camera's view, round a menu on the HUD plane, round the cinema screen), and those pixels came out teal. The game's own fades blend or come later in the pass and are left alone |
 | Other 2D draws into a display buffer (HUD, text, menus, the title) | On a plane `hud_distance` ahead of the leveled view, `hud_fov` tall, projected per eye. It has its own size, so the wide VR game fov doesn't stretch the HUD |
 | Any draw in a cinema field (below) | World and billboards: the game's own view and projection from an eye 32 mm to the side, in the GS frame as flat, shifted 32 mm along the screen. 2D: as the game drew it. The eye thread puts the frame on the cinema screen |
@@ -253,6 +253,14 @@ None of them is written to GHR.ini unless the user adds it.
 - `[vr] see-through eye N field F`: the flat oval and the eye's (centre from the frame's middle, radii, hiding
   distance), every 600 fields, every 30 with `PS2X_VR_DUMP`.
 - `PS2X_VR_PTRACE=1` lets a sampler outside the game's container attach (Yama's ptrace scope 1).
+- `PS2X_VR_MENU_ANCHOR=0` keeps full-screen menus on the gameplay HUD's plane; `PS2X_VR_MENU_ANCHOR_SKIP=<n>` leaves
+  the first n openings there, for before and after dumps in one run. `[vr] menu: placed at yaw ...` logs each placing.
+- `KAMITE_ROOM_JUMP=<room hex>:<point>[:<frames>]` (any build, scripted runs): the F2 menu's room jump, once, after
+  Gene has been in play that many frames in a row (300 by default). `104:0` is Elvis's room; jumping there from the
+  first street ends level 1-1 and brings up the map screen (save, continue, shop, casino). With
+  `KAMITE_CHEATS=god=1+onehit=1` a script gets from the title to the shop, Elvis and Stage 1's clear in a few minutes.
+- In a scripted run the mouse buttons are the attacks (square on the left button, triangle on the right, through
+  `xkey`'s `button1` and `button3`), arrow keys move menu cursors, Space confirms and BackSpace backs out.
 
 ## Measured (2026-11-26, Steam Frame, forced render in standby)
 
@@ -299,15 +307,29 @@ the time; PCSX2 then waited 5 to 36 ms per 10 s for it and the GS thread's swapc
 0.6 s per 10 s, and the game still averaged 99.8%. Per-thread CPU in the fight at 90 Hz (top -H, 20 s): GameThread
 43%, GSThread 35%, GameThread 33%, VUThread 22%, GIFThread 6%, VREyes 1%.
 
+## Measured (2026-11-26, round 7)
+
+Run s4: the final build at 90 Hz paced eyes (`PS2X_VR_FORCE_HZ=90`), 150 s of Stage 1's street fight (scripted mouse
+attacks, god mode and dizzy on so nobody dies). Game 30.0 FPS (28 at the lowest second), 60.0 fields (59), speed
+100.0% (99). Eye thread 85.5 to 86.5 frames a second, 0 missed, 0.05 to 0.08 ms of CPU a frame, the newest pair's
+fence 2.8 to 3.8 ms. PCSX2's GPU 6.2 to 9.6 ms a present. Skipped fields 0. Per thread (top -H, 20 s): GameThread
+38%, GameThread 28%, GSThread 21%, VUThread 15%, GIFThread 4%, VREyes 1%.
+
 ## Known defects
 
 - The first field of a cinema switch can still be the old rule's picture (a camera cut's first field drawn
   immersive). It's under the fade's black hold.
-- The see-through oval's dither outside the oval (the `SeeThroughWall` share of an opened wall) reads as fine
-  horizontal stripes at 3x; that's the flat look, just bigger in the eye.
-- The pause menu and the other full-screen menus sit on the HUD plane (60 degrees tall at 1.5 m) over black. The pause
-  menu's picture (8-bit, uploaded by the game to 0x3800 every field: the panel over brick) is the whole flat screen, so
-  nothing of the game's is missing, but there's no frozen world round it.
+- The see-through oval's dither outside the oval (the `SeeThroughWall` share of an opened wall) reads as banded
+  horizontal stripes. Round 7 put the flat game's own dump beside the eye at 1:1: the flat picture has the same bands,
+  so it's the game's look and stays.
+- The pause menu and the other full-screen menus sit on a plane 60 degrees tall at 1.5 m, placed where the head looks
+  when they open (round 7). The pause menu's picture (8-bit, uploaded by the game to 0x3800 every field: the panel over
+  brick) is the whole flat screen, so nothing of the game's is missing, but there's no frozen world round it. The map
+  screen after a room change has the live world round it instead (the game keeps drawing the room under the map).
+- The large hard-edged dark patches on the ground in Stage 1's fight are the buildings' own shadows. The identity
+  dumps (the flat camera through the same pipeline) show the same hard shadows.
+- The Stage 1 load drops to about 72% speed for 5 to 8 seconds on a fresh install while the stage's shaders compile
+  (round 3 and round 7 runs both have it). The fight after it holds 100%.
 - No VR settings page yet.
 - Sprites stay axis-aligned, so HUD sprites won't counter-roll with the head.
 
@@ -327,4 +349,7 @@ the time; PCSX2 then waited 5 to 36 ms per 10 s for it and the GS thread's swapc
 | Cutscene cinema as its own projection layer, fade through black | vr-stereo, 2026-11-26 | eye dumps fill the frame; the logged layer fov composited offline lands on the ideal 3.6 m rectangle at yaw 0 and 30 | |
 | Camera cuts (death, Continue, grabs, roulette) on the cinema | vr-stereo, 2026-11-26 | `[vr] scene` switches and dumps (round 6) | |
 | See-through oval per eye | vr-stereo, 2026-11-26 | dumps behind a wall (both eyes open round Gene) and in open ground (no holes) | |
+| Full-screen menus placed where the head looks as they open | vr-stereo, 2026-11-26 | pause dumps with the head at 45 degrees, before and after (round 7) | |
+| Stage 1 screens: level-up, map, shop, buy pages, Elvis, Stage 1 clear, save | vr-stereo, 2026-11-26 | both-eye dumps (round 7) | |
+| Text on narrow pages on the HUD plane | vr-stereo, 2026-11-26 | map screen after a room change, before and after (round 7) | |
 | View hold recentre and buzz, pause on focus loss | vr-stereo, 2026-11-26 | builds; not exercised unattended (needs a wearer) | |

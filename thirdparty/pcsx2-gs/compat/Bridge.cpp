@@ -1083,6 +1083,11 @@ PCSX2GS_EXPORT void pcsx2gs_set_option(const char *key, const char *value)
         pcsx2gs::stereo::SetCutscene(value && value[0] == '1');
         return;
     }
+    if (std::strcmp(key, "vr_menu") == 0) // VR: "1" while a full-screen menu is up (menu_buttons.cpp)
+    {
+        pcsx2gs::stereo::SetMenu(value && value[0] == '1');
+        return;
+    }
     if (std::strcmp(key, "vr_settings") == 0) // VR: GHR.ini [VR], "key=value key=value"
     {
         pcsx2gs::stereo::Settings s = pcsx2gs::stereo::GetSettings();
