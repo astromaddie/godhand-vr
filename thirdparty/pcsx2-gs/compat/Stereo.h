@@ -33,7 +33,9 @@ namespace pcsx2gs::stereo
 	void SetEyes(const EyePose eyes[2]);
 	// Any thread: the game camera's world-to-screen matrix (column-major, as camera.cpp's project uses it), and the
 	// turn camera.cpp gave it toward the head (radians: yaw about world up as Steer() gives it, pitch up).
-	void SetCamera(const float m[16], float steer_yaw = 0.0f, float steer_pitch = 0.0f);
+	// player: the player camera (false: another one, which the game only sends while the player camera is idle: the
+	// death camera, the Continue screen; such fields go on the cinema screen like cutscenes).
+	void SetCamera(const float m[16], float steer_yaw = 0.0f, float steer_pitch = 0.0f, bool player = true);
 	// Any thread: where the head looks relative to the game camera's own heading, for camera.cpp to turn the camera
 	// there (yaw, pitch; radians). False without a headset or a camera.
 	bool Steer(float& yaw, float& pitch);
@@ -41,6 +43,27 @@ namespace pcsx2gs::stereo
 	// the default) such fields go on a screen ahead (cinema_distance, cinema_width), the game's own view with the eyes
 	// the IPD apart, from the field after the change on.
 	void SetCutscene(bool on);
+	// The cinema screen in the recentred space: distance ahead and width (metres), and its height over its width.
+	struct CinemaScreen
+	{
+		float distance, width, aspect;
+	};
+	CinemaScreen Cinema();
+	// What a field's eyes show (SubmitEyes): gameplay, the cinema, or the cinema's last fields before gameplay (the
+	// hold after the game's flag went: the eye thread fades out over them).
+	enum Scene : int
+	{
+		Gameplay = 0,
+		CinemaScene = 1,
+		CinemaEnding = 2,
+	};
+
+	// GSRendererHW::ApplySeeThrough through Bridge's GetSeeThrough, in Full mode: the see-through oval for the eye
+	// being drawn. In: the oval as the game gives it (flat screen centre, radii in GS pixels, the distance where hiding
+	// starts, the game's eye, the inverse of its world-to-screen matrix, row-major) and Gene's middle in the world.
+	// Out: the same for this eye's own projection (its screen, eye and inverse), so the shader rebuilds each pixel's
+	// world position from the eye's picture. False when there's no eye camera this draw (or a cinema field).
+	bool EyeSeeThrough(float& cx, float& cy, float& rx, float& ry, float& start, float eye[3], float inverse[16], const float centre[3]);
 
 	// Settings (GHR.ini [VR], sent by the game as the "vr_settings" option; settings-standard.md key names).
 	struct Settings
@@ -80,8 +103,6 @@ namespace pcsx2gs::stereo
 		uint32_t disp_fbw;           // the shown circuit's DISPFB FBW
 		uint64_t prim, alpha, test, tex0; // raw registers, for the draw log
 		uint32_t fba, fbmsk, pabe, fogcol;
-		bool clip = false;          // out: draw this one inside clip_rect only (the cinema screen), scissor units
-		int clip_rect[4] = {};      // x0, y0, x1, y1 (inclusive)
 	};
 	void PrepareDraw(DrawCtx& d);
 	// GSState's TRXDIR handler: a transfer starts (dir 0 host to local, 1 local to host, 2 local to local). Diagnostics
@@ -117,7 +138,8 @@ namespace pcsx2gs::stereo
 		void RequestRecentre(); // any thread: recentre at the next eye frame (the View hold)
 		// GS thread, at the field's end: each eye's picture (src: the frame's part of it, in texels) into the
 		// swapchains, shown with the poses it was drawn for.
-		void SubmitEyes(GSTexture* const eyes[2], const int src[4], const EyePose used[2]);
+		// scene: what they show (Scene); in the cinema they go on the screen as a projection layer of their own.
+		void SubmitEyes(GSTexture* const eyes[2], const int src[4], const EyePose used[2], int scene);
 		void AfterPresent(); // GS thread, after GSvsync: the eye images go back to the runtime once submitted
 		// The eye thread's [vr-perf] numbers since the last call (any thread).
 		struct Perf

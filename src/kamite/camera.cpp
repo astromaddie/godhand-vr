@@ -598,12 +598,13 @@ namespace kamite
             {
                 float vm[16];
                 std::memcpy(vm, rdram + camera, sizeof(vm));
-                char text[18 * 18];
+                char text[20 * 20];
                 int at = 0;
                 for (int i = 0; i < 16 && at < static_cast<int>(sizeof(text)) - 18; ++i)
                     at += std::snprintf(text + at, sizeof(text) - at, "%.9g ", vm[i]);
                 const bool steered = (camera & PS2_RAM_MASK) == g_vrSteered;
-                std::snprintf(text + at, sizeof(text) - at, "%.9g %.9g", steered ? g_vrSteerYaw : 0.0f, steered ? g_vrSteerPitch : 0.0f);
+                std::snprintf(text + at, sizeof(text) - at, "%.9g %.9g %d", steered ? g_vrSteerYaw : 0.0f, steered ? g_vrSteerPitch : 0.0f,
+                              camera == g_playerCamera.load(std::memory_order_relaxed) ? 1 : 0);
                 GSPcsx2Backend::SetOption("vr_camera", text);
             }
             if (camera != g_playerCamera.load(std::memory_order_relaxed))
@@ -805,8 +806,12 @@ namespace kamite
                 length += std::snprintf(text + length, sizeof(text) - static_cast<size_t>(length), " %.9g", inverse[i]);
             // The rest of a wall the oval opens (the renderer: draws reaching into the oval), see-through this much.
             if (length > 0 && length < static_cast<int>(sizeof(text)))
-                std::snprintf(text + length, sizeof(text) - static_cast<size_t>(length), " %.3f",
-                              g_seeWall.load(std::memory_order_relaxed) / 100.0f);
+                length += std::snprintf(text + length, sizeof(text) - static_cast<size_t>(length), " %.3f",
+                                        g_seeWall.load(std::memory_order_relaxed) / 100.0f);
+            // Gene's middle in the world: VR's eyes rebuild the oval for their own views from it.
+            if (length > 0 && length < static_cast<int>(sizeof(text)))
+                std::snprintf(text + length, sizeof(text) - static_cast<size_t>(length), " %.5f %.5f %.5f", centre[0], centre[1],
+                              centre[2]);
             if (!g_seeSent)
                 KM_TRACE(Game, "see-through on: " << text);
             g_seeSent = GSPcsx2Backend::SetOption("see_through", text);

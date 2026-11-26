@@ -2607,8 +2607,6 @@ void GSState::FlushPrim()
 #endif
 		// pcsx2gs (Kamite): VR stereo re-projects the draw for the eye being drawn (the carried-over vertices were
 		// copied above, untouched).
-		GIFRegSCISSOR kamite_scissor = {};
-		bool kamite_clip = false;
 		if (pcsx2gs::stereo::On())
 		{
 			pcsx2gs::stereo::DrawCtx d;
@@ -2644,15 +2642,6 @@ void GSState::FlushPrim()
 			d.pabe = m_env.PABE.PABE;
 			d.fogcol = m_env.FOGCOL.U32[0];
 			pcsx2gs::stereo::PrepareDraw(d);
-			if (d.clip) // this draw only inside the cinema screen; the game's scissor goes back after it
-			{
-				kamite_clip = true;
-				kamite_scissor = m_context->SCISSOR;
-				m_context->SCISSOR.SCAX0 = std::max<int>(m_context->SCISSOR.SCAX0, d.clip_rect[0]);
-				m_context->SCISSOR.SCAY0 = std::max<int>(m_context->SCISSOR.SCAY0, d.clip_rect[1]);
-				m_context->SCISSOR.SCAX1 = std::min<int>(m_context->SCISSOR.SCAX1, d.clip_rect[2]);
-				m_context->SCISSOR.SCAY1 = std::min<int>(m_context->SCISSOR.SCAY1, d.clip_rect[3]);
-			}
 		}
 
 		// Update scissor, it may have been modified by a previous draw
@@ -2726,11 +2715,6 @@ void GSState::FlushPrim()
 
 		if (!skip_draw)
 			Draw();
-		if (kamite_clip)
-		{
-			m_context->SCISSOR = kamite_scissor;
-			m_context->UpdateScissor();
-		}
 
 		g_perfmon.Put(GSPerfMon::Draw, 1);
 		g_perfmon.Put(GSPerfMon::Prim, idx_buff.tail / GSUtil::GetVertexCount(PRIM->PRIM));

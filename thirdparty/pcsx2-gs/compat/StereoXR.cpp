@@ -180,10 +180,14 @@ namespace pcsx2gs::stereo::xr
 		struct Pair // a field's eye pictures, released and ready to show
 		{
 			bool valid = false;
+			int scene = Gameplay; // Scene: in the cinema the pictures go on the screen
 			EyePose pose[2];
 			VkFence fence = VK_NULL_HANDLE; // signalled once the copies into the swapchain images are done
 			bool fence_waited = true;
 		};
+
+		constexpr int kFadeLevels = 32; // fade cells 1..32: alpha k / 32 (cell 0 unused)
+		constexpr int kFadeCell = 8;    // texels a cell; a layer samples its middle 4x4
 
 		struct Host
 		{
@@ -208,6 +212,16 @@ namespace pcsx2gs::stereo::xr
 			bool pending = false; // eye copies recorded, waiting for the present's submit
 			uint64_t pending_counter = 0;
 			EyePose pending_pose[2];
+			int pending_scene = Gameplay;
+			// The fade (and the cinema's black surround): a small swapchain of black cells, cell k with alpha k / 32,
+			// filled once. A fade is a quad of one cell over the view; the cinema's surround is a projection layer of
+			// the opaque cell. (SteamVR has no XR_KHR_composition_layer_color_scale_bias.)
+			Eye fade;
+			bool fade_filling = false;           // GS thread: filled, to be released after the present's submit
+			std::atomic<bool> fade_ready{false}; // released once: the eye thread can show it
+			// The eye thread's fade state.
+			double black = 0, black_at = 0, switch_at = -1, ending_since = -1;
+			int shown_cinema = -1;
 			VkFence fences[3] = {};
 			int fence_next = 0;
 			// recentre
@@ -490,6 +504,33 @@ namespace pcsx2gs::stereo::xr
 					x.eyes[e].images.push_back(std::move(t));
 				}
 				std::fprintf(stderr, "[openxr] eye %d: %u swapchain images\n", e, in);
+			}
+			{
+				XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+				ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT |
+								(mutable_view ? XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT : 0);
+				ci.format = x.format;
+				ci.sampleCount = 1;
+				ci.width = kFadeCell * (kFadeLevels + 1);
+				ci.height = kFadeCell;
+				ci.faceCount = ci.arraySize = ci.mipCount = 1;
+				if (Ok(a.xrCreateSwapchain(x.session, &ci, &x.fade.chain), "xrCreateSwapchain (fade)"))
+				{
+					uint32_t in = 0;
+					a.xrEnumerateSwapchainImages(x.fade.chain, 0, &in, nullptr);
+					std::vector<XrSwapchainImageVulkan2KHR> imgs(in, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR});
+					a.xrEnumerateSwapchainImages(x.fade.chain, in, &in, reinterpret_cast<XrSwapchainImageBaseHeader*>(imgs.data()));
+					for (const auto& img : imgs)
+						if (auto t = GSTextureVK::Adopt(img.image, GSTexture::RenderTarget, GSTexture::Format::Color,
+								static_cast<int>(ci.width), static_cast<int>(ci.height), 1, VK_FORMAT_R8G8B8A8_UNORM))
+							x.fade.images.push_back(std::move(t));
+					if (x.fade.images.size() != in)
+					{
+						x.fade.images.clear();
+						a.xrDestroySwapchain(x.fade.chain);
+						x.fade.chain = XR_NULL_HANDLE;
+					}
+				}
 			}
 			VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
 			fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
@@ -893,28 +934,108 @@ namespace pcsx2gs::stereo::xr
 					Recentre(fs.predictedDisplayTime);
 				}
 				XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
-				XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+				XrCompositionLayerProjectionView cv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+				XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION}, screen{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+				XrCompositionLayerQuad fade{XR_TYPE_COMPOSITION_LAYER_QUAD};
+				const XrCompositionLayerBaseHeader* layers[3] = {};
+				uint32_t layerCount = 0;
+				const bool fadeOk = x.fade_ready.load(std::memory_order_acquire);
+				const auto cell = [](int k) { return XrRect2Di{{k * kFadeCell + kFadeCell / 4, kFadeCell / 4}, {kFadeCell / 2, kFadeCell / 2}}; };
+				const bool cinema = pair.scene != Gameplay && fadeOk;
 				const bool submit = render && pair.valid;
 				if (submit)
 				{
+					// The eyes' own views: the eye pictures, or in the cinema the black surround (the opaque fade cell).
 					for (int e = 0; e < 2; e++)
 					{
 						const EyePose& p = pair.pose[e];
 						pv[e].pose.orientation = {p.orientation[0], p.orientation[1], p.orientation[2], p.orientation[3]};
 						pv[e].pose.position = {p.position[0], p.position[1], p.position[2]};
 						pv[e].fov = {std::atan(p.tan_left), std::atan(p.tan_right), std::atan(p.tan_up), std::atan(p.tan_down)};
-						pv[e].subImage.swapchain = x.eyes[e].chain;
-						pv[e].subImage.imageRect = {{0, 0}, {static_cast<int32_t>(x.w), static_cast<int32_t>(x.h)}};
+						pv[e].subImage.swapchain = cinema ? x.fade.chain : x.eyes[e].chain;
+						pv[e].subImage.imageRect = cinema ? cell(kFadeLevels) : XrRect2Di{{0, 0}, {static_cast<int32_t>(x.w), static_cast<int32_t>(x.h)}};
 					}
 					layer.space = x.play;
 					layer.viewCount = 2;
 					layer.views = pv;
+					layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer);
+					// The cinema: each eye's picture is its view of the screen, a rectangle cinema_distance ahead in the
+					// recentred space, so the view's pose is the screen's (facing back along +z) at the eye, and its
+					// fov the screen's corners from there. The compositor puts it on that rectangle exactly.
+					if (cinema)
+					{
+						const CinemaScreen c = Cinema();
+						const double hw = 0.5 * c.width, hh = 0.5 * c.width * c.aspect;
+						bool ok = true;
+						for (int e = 0; e < 2; e++)
+						{
+							const EyePose& p = pair.pose[e];
+							const double dz = c.distance + p.position[2];
+							ok &= dz > 0.2;
+							cv[e].pose.orientation = {0, 0, 0, 1};
+							cv[e].pose.position = {p.position[0], p.position[1], p.position[2]};
+							cv[e].fov = {static_cast<float>(std::atan((-hw - p.position[0]) / dz)), static_cast<float>(std::atan((hw - p.position[0]) / dz)),
+								static_cast<float>(std::atan((hh - p.position[1]) / dz)), static_cast<float>(std::atan((-hh - p.position[1]) / dz))};
+							cv[e].subImage.swapchain = x.eyes[e].chain;
+							cv[e].subImage.imageRect = {{0, 0}, {static_cast<int32_t>(x.w), static_cast<int32_t>(x.h)}};
+						}
+						if (ok)
+						{
+							screen.space = x.play;
+							screen.viewCount = 2;
+							screen.views = cv;
+							layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&screen);
+						}
+						static double logged = -100;
+						if (NowS() - logged > 5 || x.shown_cinema != 1)
+						{
+							logged = NowS();
+							std::fprintf(stderr, "[vr] cinema layer: eyes at %.3f %.3f %.3f / %.3f %.3f %.3f, fov L %.2f %.2f %.2f %.2f R %.2f %.2f %.2f %.2f (deg)\n",
+								cv[0].pose.position.x, cv[0].pose.position.y, cv[0].pose.position.z, cv[1].pose.position.x, cv[1].pose.position.y,
+								cv[1].pose.position.z, cv[0].fov.angleLeft * 57.2958, cv[0].fov.angleRight * 57.2958, cv[0].fov.angleUp * 57.2958,
+								cv[0].fov.angleDown * 57.2958, cv[1].fov.angleLeft * 57.2958, cv[1].fov.angleRight * 57.2958,
+								cv[1].fov.angleUp * 57.2958, cv[1].fov.angleDown * 57.2958);
+						}
+					}
+					// Every change between the cinema and gameplay goes through black: in at once on the switch (the
+					// field's picture is already the new scene's), held 0.08 s, then up over 0.25 s; out over the
+					// cinema's hold before gameplay (CinemaEnding). Darkening is immediate, brightening rate-limited.
+					const double now = NowS();
+					const int isCinema = pair.scene != Gameplay ? 1 : 0;
+					if (x.shown_cinema >= 0 && isCinema != x.shown_cinema)
+						x.switch_at = now;
+					x.shown_cinema = isCinema;
+					double target = (x.switch_at >= 0 && now - x.switch_at < 0.08) ? 1.0 : 0.0;
+					if (pair.scene == CinemaEnding)
+					{
+						if (x.ending_since < 0)
+							x.ending_since = now;
+						target = std::max(target, std::clamp((now - x.ending_since) / 0.12, 0.0, 1.0));
+					}
+					else
+						x.ending_since = -1;
+					const double dt = std::clamp(now - x.black_at, 0.0, 0.1);
+					x.black_at = now;
+					x.black = target >= x.black ? target : std::max(target, x.black - dt / 0.25);
+					const int level = static_cast<int>(std::lround(x.black * kFadeLevels));
+					if (level > 0 && fadeOk)
+					{
+						// Over the whole view, 1 m ahead in view space (the eyes' fov is under 2 on any tangent).
+						fade.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+						fade.space = x.view;
+						fade.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+						fade.subImage.swapchain = x.fade.chain;
+						fade.subImage.imageRect = cell(std::min(level, kFadeLevels));
+						fade.pose.orientation = {0, 0, 0, 1};
+						fade.pose.position = {0, 0, -1};
+						fade.size = {4, 4};
+						layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&fade);
+					}
 				}
-				const XrCompositionLayerBaseHeader* layers[] = {reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer)};
 				XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
 				ei.displayTime = fs.predictedDisplayTime;
 				ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-				ei.layerCount = submit ? 1 : 0;
+				ei.layerCount = submit ? layerCount : 0;
 				ei.layers = submit ? layers : nullptr;
 				const double e0 = NowS();
 				Ok(Queued([&] { return a.xrEndFrame(x.session, &ei); }), "xrEndFrame");
@@ -1019,13 +1140,18 @@ namespace pcsx2gs::stereo::xr
 			vkDeviceWaitIdle(x.device);
 		}
 		PacedDestroy();
-		for (Eye& e : x.eyes)
+		for (Eye* e : {&x.eyes[0], &x.eyes[1], &x.fade})
 		{
-			e.images.clear(); // the views only: the runtime owns the images
-			if (e.chain)
-				a.xrDestroySwapchain(e.chain);
-			e.chain = XR_NULL_HANDLE;
+			e->images.clear(); // the views only: the runtime owns the images
+			if (e->chain)
+				a.xrDestroySwapchain(e->chain);
+			e->chain = XR_NULL_HANDLE;
 		}
+		x.fade_ready = false;
+		x.fade_filling = false;
+		x.shown_cinema = -1;
+		x.switch_at = x.ending_since = -1;
+		x.black = 0;
 		for (VkFence& f : x.fences)
 		{
 			if (f)
@@ -1074,12 +1200,34 @@ namespace pcsx2gs::stereo::vk
 
 namespace pcsx2gs::stereo::xr
 {
-	void SubmitEyes(GSTexture* const eyes[2], const int src[4], const EyePose used[2])
+	void SubmitEyes(GSTexture* const eyes[2], const int src[4], const EyePose used[2], int scene)
 	{
 		if (!x.session || !x.running || !x.should_render || !eyes[0] || !eyes[1] || !g_gs_device)
 			return;
 		const double t0 = NowS();
 		GSDeviceVK* dev = GSDeviceVK::GetInstance();
+		// The fade cells, once: black, alpha k / 32 in cell k. Released after the present's submit (AfterPresent).
+		if (x.fade.chain && !x.fade_filling && !x.fade_ready.load(std::memory_order_relaxed))
+		{
+			uint32_t fi = 0;
+			XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+			if (Ok(Queued([&] { return a.xrAcquireSwapchainImage(x.fade.chain, &ai, &fi); }), "xrAcquireSwapchainImage (fade)"))
+			{
+				XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+				wi.timeout = 50'000'000;
+				a.xrWaitSwapchainImage(x.fade.chain, &wi);
+				GSTextureVK* img = x.fade.images[fi].get();
+				img->OverrideImageLayout(GSTextureVK::Layout::ColorAttachment);
+				const int w = kFadeCell * (kFadeLevels + 1);
+				std::vector<uint32_t> px(static_cast<size_t>(w) * kFadeCell);
+				for (int y = 0; y < kFadeCell; y++)
+					for (int xx = 0; xx < w; xx++)
+						px[static_cast<size_t>(y) * w + xx] = static_cast<uint32_t>(std::lround(255.0 * (xx / kFadeCell) / kFadeLevels)) << 24;
+				img->Update(GSVector4i(0, 0, w, kFadeCell), px.data(), w * 4);
+				img->TransitionToLayout(GSTextureVK::Layout::ColorAttachment);
+				x.fade_filling = true;
+			}
+		}
 		uint32_t idx[2] = {};
 		for (int e = 0; e < 2; e++)
 		{
@@ -1117,6 +1265,7 @@ namespace pcsx2gs::stereo::xr
 		x.pending_counter = dev->GetCurrentFenceCounter();
 		x.pending_pose[0] = used[0];
 		x.pending_pose[1] = used[1];
+		x.pending_scene = scene;
 		std::lock_guard<std::mutex> lock(x.perf_mutex);
 		x.copy_s += NowS() - t0;
 	}
@@ -1145,9 +1294,17 @@ namespace pcsx2gs::stereo::xr
 			const vk::Timed released(vk::T::XrRelease);
 			Queued([&] { return a.xrReleaseSwapchainImage(x.eyes[e].chain, &ri); });
 		}
+		if (x.fade_filling)
+		{
+			XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+			if (Ok(Queued([&] { return a.xrReleaseSwapchainImage(x.fade.chain, &ri); }), "xrReleaseSwapchainImage (fade)"))
+				x.fade_ready.store(true, std::memory_order_release);
+			x.fade_filling = false;
+		}
 		{
 			std::lock_guard<std::mutex> lock(x.pair_mutex);
 			x.pair.valid = true;
+			x.pair.scene = x.pending_scene;
 			x.pair.pose[0] = used[0];
 			x.pair.pose[1] = used[1];
 			x.pair.fence = fence;
@@ -1193,7 +1350,7 @@ namespace pcsx2gs::stereo::vk
 }
 namespace pcsx2gs::stereo::xr
 {
-	void SubmitEyes(GSTexture* const[2], const int[4], const EyePose[2]) {}
+	void SubmitEyes(GSTexture* const[2], const int[4], const EyePose[2], int) {}
 	void AfterPresent() {}
 	bool TakePerf(Perf&) { return false; }
 }

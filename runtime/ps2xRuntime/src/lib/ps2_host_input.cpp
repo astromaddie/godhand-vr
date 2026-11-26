@@ -2387,6 +2387,21 @@ namespace ps2_host_input
     // game is held. Holding View (Back on Steam Input's pad) for 1 s recentres; the press still reaches the game as
     // usual. While the headset session isn't focused (standby, the system menu) the game is paused, and it runs on
     // again when focus comes back (unless someone else paused it meanwhile).
+    // The recentre's buzz (settings-standard.md 6, system: 0.6 for 80 ms) on the pad View was held on, over the game's
+    // own rumble while it lasts (vrBuzz, after updateVibration).
+    std::chrono::steady_clock::time_point g_vrBuzzUntil{};
+    int g_vrBuzzDevice = -1;
+
+    void vrBuzz()
+    {
+        if (g_vrBuzzDevice < 0)
+            return;
+        const bool on = std::chrono::steady_clock::now() < g_vrBuzzUntil;
+        ps2_host_gamepads::setRumble(g_vrBuzzDevice, on ? 0.6f : 0.0f, on ? 0.6f : 0.0f);
+        if (!on)
+            g_vrBuzzDevice = -1; // the game's own rumble again from the next sample
+    }
+
     void vrControl()
     {
         static const bool vr = []
@@ -2405,8 +2420,10 @@ namespace ps2_host_input
             return;
         last = now;
         bool back = false;
+        int backDevice = -1;
         for (int d = 0; d < ps2_host_gamepads::kMaxDevices && !back; ++d)
-            back = ps2_host_gamepads::connected(d) && ps2_host_gamepads::button(d, ps2_host_gamepads::Back);
+            if ((back = ps2_host_gamepads::connected(d) && ps2_host_gamepads::button(d, ps2_host_gamepads::Back)))
+                backDevice = d;
         bool recentre = false;
         if (!back)
             backDown = fired = false;
@@ -2419,7 +2436,11 @@ namespace ps2_host_input
             recentre = fired = true;
         const int hold = GSPcsx2Backend::VrControl(recentre ? 1 : 0);
         if (recentre)
+        {
             std::cerr << "[vr] recentre: View held for 1 s" << std::endl;
+            g_vrBuzzDevice = backDevice;
+            g_vrBuzzUntil = now + std::chrono::milliseconds(80);
+        }
         if (hold != lastHold)
         {
             std::cerr << "[vr] headset " << (hold == 1 ? "not focused: the game holds" : hold == 0 ? "focused" : "not in use") << std::endl;
@@ -2443,6 +2464,7 @@ namespace ps2_host_input
         ps2_host_gamepads::update();
         vrControl();
         updateVibration();
+        vrBuzz();
         sampleMouse();
         updateAccessKeys(); // sweep CR-9: also runs while minimized (the run loop's minimized branch calls sample())
         // Only the players that have a (port, slot): 2 without a multitap, 5 with one, 8 with two.

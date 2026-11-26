@@ -980,6 +980,8 @@ namespace pcsx2gs
     std::atomic<uint32_t> g_seeThroughFrame{0}; // g_frame when it was last given
     std::mutex g_seeThroughMutex;
     SeeThroughParams g_seeThrough{};
+    float g_seeCentre[3] = {};   // Gene's middle in the world (optional, after the wall value): VR needs it
+    bool g_seeCentreSet = false;
 
     // GSRendererHW::ApplySeeThrough (GS thread): false = off, or no frame has brought an oval for 8 fields (the game
     // stopped sending: a cutscene, a loading screen).
@@ -987,16 +989,24 @@ namespace pcsx2gs
     {
         if (!g_seeThroughOn.load(std::memory_order_relaxed))
             return false;
-        // VR: the oval and its inverse matrix are the flat camera's. In a re-projected eye they hid a checkerboard
-        // oval of the ground in front of Gene (the teal beside the life gauge), so it's off there; the identity gate
-        // keeps it, as flat.
+        // VR: the oval and its inverse matrix are the flat camera's. Used as they are in a re-projected eye they hid a
+        // checkerboard oval of the ground in front of Gene (round 5), so Full mode gives each eye its own (its screen,
+        // eye and inverse: stereo::EyeSeeThrough), and ipd mode has none. The identity gate keeps the flat one.
         const int vrMode = pcsx2gs::stereo::g_mode.load(std::memory_order_relaxed);
-        if (vrMode == pcsx2gs::stereo::Full || vrMode == pcsx2gs::stereo::Ipd)
+        if (vrMode == pcsx2gs::stereo::Ipd)
             return false;
         if (g_frame.load(std::memory_order_relaxed) - g_seeThroughFrame.load(std::memory_order_relaxed) > 8u)
             return false;
-        std::lock_guard<std::mutex> lock(g_seeThroughMutex);
-        out = g_seeThrough;
+        float centre[3];
+        bool centreSet;
+        {
+            std::lock_guard<std::mutex> lock(g_seeThroughMutex);
+            out = g_seeThrough;
+            centreSet = g_seeCentreSet;
+            std::memcpy(centre, g_seeCentre, sizeof(centre));
+        }
+        if (vrMode == pcsx2gs::stereo::Full)
+            return centreSet && pcsx2gs::stereo::EyeSeeThrough(out.cx, out.cy, out.rx, out.ry, out.start, out.eye, out.inverse, centre);
         return true;
     }
 }
@@ -1009,13 +1019,17 @@ PCSX2GS_EXPORT void pcsx2gs_set_option(const char *key, const char *value)
     if (std::strcmp(key, "see_through") == 0)
     {
         pcsx2gs::SeeThroughParams p{};
-        float *f[29] = {&p.cx, &p.cy, &p.rx, &p.ry, &p.start, &p.ramp, &p.strength, &p.soft, &p.eye[0], &p.eye[1], &p.eye[2], &p.mid};
+        float centre[3] = {};
+        float *f[32] = {&p.cx, &p.cy, &p.rx, &p.ry, &p.start, &p.ramp, &p.strength, &p.soft, &p.eye[0], &p.eye[1], &p.eye[2], &p.mid};
         for (int i = 0; i < 16; i++)
             f[12 + i] = &p.inverse[i];
         f[28] = &p.wall; // optional (an older game sends 28)
+        f[29] = &centre[0]; // optional: Gene's middle (VR)
+        f[30] = &centre[1];
+        f[31] = &centre[2];
         int read = 0;
         const char *at = value;
-        for (; read < 29; read++)
+        for (; read < 32; read++)
         {
             char *end = nullptr;
             const float v = std::strtof(at, &end);
@@ -1025,11 +1039,13 @@ PCSX2GS_EXPORT void pcsx2gs_set_option(const char *key, const char *value)
             at = end;
         }
         const bool on = read >= 28 && p.rx > 0.5f && p.ry > 0.5f && p.strength > 0.0f && p.ramp > 0.0f;
-        p.wall = read == 29 ? std::fmin(std::fmax(p.wall, 0.0f), 1.0f) : 0.0f;
+        p.wall = read >= 29 ? std::fmin(std::fmax(p.wall, 0.0f), 1.0f) : 0.0f;
         if (on)
         {
             std::lock_guard<std::mutex> lock(pcsx2gs::g_seeThroughMutex);
             pcsx2gs::g_seeThrough = p;
+            pcsx2gs::g_seeCentreSet = read == 32;
+            std::memcpy(pcsx2gs::g_seeCentre, centre, sizeof(centre));
             pcsx2gs::g_seeThroughFrame.store(pcsx2gs::g_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
         }
         pcsx2gs::g_seeThroughOn.store(on, std::memory_order_relaxed);
@@ -1048,8 +1064,9 @@ PCSX2GS_EXPORT void pcsx2gs_set_option(const char *key, const char *value)
             at = end;
         }
         // camera.cpp's turn toward the head, when it sent one (yaw, pitch)
-        float steer[2] = {0.0f, 0.0f};
-        for (int i = 0; i < 2; i++)
+        // and whether it's the player camera (1, the default) or another (the death camera, Continue, the title)
+        float steer[3] = {0.0f, 0.0f, 1.0f};
+        for (int i = 0; i < 3; i++)
         {
             char *end = nullptr;
             const float v = std::strtof(at, &end);
@@ -1058,7 +1075,7 @@ PCSX2GS_EXPORT void pcsx2gs_set_option(const char *key, const char *value)
             steer[i] = v;
             at = end;
         }
-        pcsx2gs::stereo::SetCamera(m, steer[0], steer[1]);
+        pcsx2gs::stereo::SetCamera(m, steer[0], steer[1], steer[2] != 0.0f);
         return;
     }
     if (std::strcmp(key, "vr_scene") == 0) // VR: "1" while the game plays a cutscene or a movie (camera.cpp)
