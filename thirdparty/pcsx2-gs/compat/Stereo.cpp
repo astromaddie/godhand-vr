@@ -90,6 +90,7 @@ namespace pcsx2gs::stereo
 		bool g_cameraHeld = false;       // and a game camera held on the player's view (SetCamera)
 		EyePose g_eyes[2] = {};
 		bool g_eyesSet = false;
+		Gaze g_gaze; // the gaze taken with g_eyes (SetEyes)
 		// GHR.ini [VR] reaches here as PS2X_VR_<KEY> (the game's ini loader sets them); "vr_settings" changes them live.
 		Settings g_settings = []() {
 			Settings s;
@@ -131,6 +132,21 @@ namespace pcsx2gs::stereo
 		int g_frameRect[4] = {0, 0, 0, 0}; // the scene's scissor (GS pixels) in the last world draw
 		bool g_fovDraw = false; // the draw PrepareDraw last saw is part of an eye's own picture (FoveateDraw)
 		struct { bool valid = false; double pcx = 0, pcy = 0, hw = 0, hh = 0; } g_fovProj; // the last world draw's projection, kept across fields (FoveaFrame)
+		// Gaze-steered foveation (SteerFovea, once a field): where each eye's full-density region is centred this field.
+		struct GazeSteer
+		{
+			int state = 0;                          // Fovea::state
+			float cx[2] = {}, cy[2] = {};           // the leash's centre per eye (tangents of the eye's picture)
+			float from_cx[2] = {}, from_cy[2] = {}; // where an ease back to the fixed map starts
+			double lost_at = 0, ease_at = 0;
+			uint64_t fields[4] = {}; // fields in each state, for the log
+			uint64_t moves = 0;      // fields the leash moved the centre
+			double log_at = 0;
+			int logged = 0;
+		} g_steer;
+		float g_foveaC[2][2] = {};           // this field's centre per eye (tangents)
+		float g_foveaShape[3] = {30, 20, 2}; // and its inner, ramp, gmax
+		int g_foveaState = 0;
 		// PS2X_VR_DRAWLOG=<n>: every draw of every n-th replayed field (the left eye's pass) and the rule it got (stderr).
 		uint32_t g_drawLogField = 0;
 		bool g_drawLog = false;
@@ -256,6 +272,160 @@ namespace pcsx2gs::stereo
 			r[6] = 2 * (x * z - y * w); r[7] = 2 * (y * z + x * w); r[8] = 1 - 2 * (x * x + y * y);
 		}
 
+		// Foveation's falloff for the level (Foveation()): {inner, ramp, gmax} for the fixed map on the eye's axis (round
+		// 13's) and for the region that follows the gaze (PS2X_VR_GAZE_INNER and PS2X_VR_GAZE_RAMP degrees, default 8
+		// and 16). Level 1 never goes below the middle's angular density (gmax 1), 2 to half of it, 3 to a quarter.
+		void FoveaShape(bool gaze, float out[3])
+		{
+			static const float gInner = std::clamp(EnvFloat("PS2X_VR_GAZE_INNER", 8.0f), 0.0f, 60.0f);
+			static const float gRamp = std::clamp(EnvFloat("PS2X_VR_GAZE_RAMP", 16.0f), 1.0f, 60.0f);
+			const int level = Foveation();
+			out[2] = level >= 3 ? 4.0f : level == 2 ? 2.0f : 1.0f;
+			if (gaze)
+			{
+				out[0] = gInner;
+				out[1] = gRamp;
+			}
+			else
+			{
+				out[0] = level >= 3 ? 25.0f : 30.0f;
+				out[1] = level >= 3 ? 25.0f : 20.0f;
+			}
+		}
+
+		// Unit direction of tangents (x right, y up, 1 forward), and the angle between two.
+		void TanDir(float tx, float ty, double v[3])
+		{
+			const double n = std::sqrt(1.0 + double(tx) * tx + double(ty) * ty);
+			v[0] = tx / n;
+			v[1] = ty / n;
+			v[2] = 1.0 / n;
+		}
+		double AngleDeg(float ax, float ay, float bx, float by)
+		{
+			double a[3], b[3];
+			TanDir(ax, ay, a);
+			TanDir(bx, by, b);
+			return std::acos(std::clamp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], -1.0, 1.0)) * 57.29577951308232;
+		}
+
+		// Once a field, with its eyes: where each eye's full-density region sits. While the gaze is valid the centre
+		// trails it on a leash (PS2X_VR_GAZE_LEASH degrees, default 2): it doesn't move while the gaze stays within the
+		// leash, and moves only as far as it must when the gaze leaves it, so tracker noise and small drifts don't
+		// rebuild the map. A lost gaze (a blink, a dropout) holds the centre for PS2X_VR_GAZE_HOLD seconds (0.3), then
+		// eases back to the fixed map over PS2X_VR_GAZE_EASE seconds (0.5). A gaze coming back puts the centre on it at
+		// once (only regions the eye isn't on get coarser).
+		void SteerFovea(const Gaze& gaze)
+		{
+			static const float leash = std::clamp(EnvFloat("PS2X_VR_GAZE_LEASH", 2.0f), 0.0f, 20.0f);
+			static const double hold = std::clamp(EnvFloat("PS2X_VR_GAZE_HOLD", 0.3f), 0.0f, 10.0f);
+			static const double ease = std::clamp(EnvFloat("PS2X_VR_GAZE_EASE", 0.5f), 0.01f, 10.0f);
+			GazeSteer& s = g_steer;
+			const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+			const int before = s.state;
+			const bool on = GazeFoveation() && Foveation() > 0;
+			const bool valid = on && gaze.valid && std::isfinite(gaze.tx[0] + gaze.ty[0] + gaze.tx[1] + gaze.ty[1]);
+			if (valid)
+			{
+				if (s.state == 0 || s.state == 3)
+				{
+					for (int e = 0; e < 2; e++)
+						s.cx[e] = gaze.tx[e], s.cy[e] = gaze.ty[e];
+				}
+				else
+				{
+					bool moved = false;
+					for (int e = 0; e < 2; e++)
+					{
+						const double d = AngleDeg(gaze.tx[e], gaze.ty[e], s.cx[e], s.cy[e]);
+						if (d > leash && d > 1e-6)
+						{
+							// Along the arc from the centre toward the gaze, to the leash's length from the gaze.
+							double a[3], b[3], v[3];
+							TanDir(s.cx[e], s.cy[e], a);
+							TanDir(gaze.tx[e], gaze.ty[e], b);
+							const double t = 1.0 - leash / d;
+							for (int k = 0; k < 3; k++)
+								v[k] = a[k] + (b[k] - a[k]) * t;
+							if (v[2] > 1e-3)
+							{
+								s.cx[e] = static_cast<float>(v[0] / v[2]);
+								s.cy[e] = static_cast<float>(v[1] / v[2]);
+							}
+							else
+							{
+								s.cx[e] = gaze.tx[e];
+								s.cy[e] = gaze.ty[e];
+							}
+							moved = true;
+						}
+					}
+					s.moves += moved;
+				}
+				s.state = 1;
+			}
+			else if (s.state == 1)
+			{
+				s.state = 2;
+				s.lost_at = now;
+			}
+			else if (s.state == 2 && now - s.lost_at > hold)
+			{
+				s.state = 3;
+				s.ease_at = now;
+				for (int e = 0; e < 2; e++)
+					s.from_cx[e] = s.cx[e], s.from_cy[e] = s.cy[e];
+			}
+			if (!on)
+				s.state = 0;
+			float fixed[3], follow[3];
+			FoveaShape(false, fixed);
+			FoveaShape(true, follow);
+			if (s.state == 3)
+			{
+				double b = std::clamp((now - s.ease_at) / ease, 0.0, 1.0);
+				b = b * b * (3 - 2 * b);
+				for (int e = 0; e < 2; e++)
+				{
+					g_foveaC[e][0] = static_cast<float>(s.from_cx[e] * (1 - b));
+					g_foveaC[e][1] = static_cast<float>(s.from_cy[e] * (1 - b));
+				}
+				for (int k = 0; k < 3; k++)
+					g_foveaShape[k] = static_cast<float>(follow[k] + (fixed[k] - follow[k]) * b);
+				if (now - s.ease_at >= ease)
+					s.state = 0;
+			}
+			if (s.state == 0)
+			{
+				for (int e = 0; e < 2; e++)
+					g_foveaC[e][0] = g_foveaC[e][1] = 0.0f;
+				std::memcpy(g_foveaShape, fixed, sizeof(fixed));
+			}
+			else if (s.state == 1 || s.state == 2)
+			{
+				for (int e = 0; e < 2; e++)
+					g_foveaC[e][0] = s.cx[e], g_foveaC[e][1] = s.cy[e];
+				std::memcpy(g_foveaShape, follow, sizeof(follow));
+			}
+			g_foveaState = s.state;
+			s.fields[s.state]++;
+			static const char* names[4] = {"the fixed map", "following the gaze", "holding through a lost gaze", "easing back to the fixed map"};
+			if (s.state != before && s.logged < 60)
+			{
+				s.logged++;
+				std::fprintf(stderr, "[vr-gaze] field %u: %s%s (left eye centre %.1f, %.1f degrees)\n", g_serial.load(std::memory_order_relaxed),
+					names[s.state], gaze.injected ? ", injected gaze" : "", std::atan(g_foveaC[0][0]) * 57.29578, std::atan(g_foveaC[0][1]) * 57.29578);
+			}
+			if (now - s.log_at > 20.0)
+			{
+				s.log_at = now;
+				std::fprintf(stderr, "[vr-gaze] fields: following %llu (leash moved %llu), holding %llu, easing %llu, fixed %llu; now %s, left eye centre %.1f, %.1f degrees\n",
+					static_cast<unsigned long long>(s.fields[1]), static_cast<unsigned long long>(s.moves), static_cast<unsigned long long>(s.fields[2]),
+					static_cast<unsigned long long>(s.fields[3]), static_cast<unsigned long long>(s.fields[0]), names[s.state],
+					std::atan(g_foveaC[0][0]) * 57.29578, std::atan(g_foveaC[0][1]) * 57.29578);
+			}
+		}
+
 		// The eyes for the field about to be drawn.
 		void PrepareEyes()
 		{
@@ -263,6 +433,7 @@ namespace pcsx2gs::stereo
 			bool cameraSet;
 			EyePose eyes[2];
 			bool eyesSet;
+			Gaze gaze;
 			double steerYaw;
 			const Settings set = Current();
 			{
@@ -272,6 +443,7 @@ namespace pcsx2gs::stereo
 				eyes[0] = g_eyes[0];
 				eyes[1] = g_eyes[1];
 				eyesSet = g_eyesSet;
+				gaze = g_gaze;
 				steerYaw = g_steerYaw;
 				g_fieldCamera = g_cameraSerial;
 			}
@@ -290,6 +462,7 @@ namespace pcsx2gs::stereo
 			}
 			g_used[0] = eyes[0];
 			g_used[1] = eyes[1];
+			SteerFovea(gaze);
 			// World scale and head translation (settings-standard.md 5): the head's centre moves head_translation times
 			// as far, and both it and the eyes' offsets from it shrink by the world's apparent size.
 			{
@@ -622,14 +795,20 @@ namespace pcsx2gs::stereo
 			if (!dir || !*dir)
 				return;
 			const uint32_t serial = g_serial.load(std::memory_order_relaxed);
-			// PS2X_VR_DUMP_TRIGGER=<file>: a run script creates it to dump the next two fields (checked every 30).
+			// PS2X_VR_DUMP_TRIGGER=<file>: a run script creates it to dump the next PS2X_VR_DUMP_TRIGGER_FIELDS fields
+			// (default 2; checked every 30).
 			static const char* trigger = std::getenv("PS2X_VR_DUMP_TRIGGER");
+			static const uint32_t runFields = static_cast<uint32_t>(std::clamp(EnvFloat("PS2X_VR_DUMP_TRIGGER_FIELDS", 2.0f), 1.0f, 60.0f));
 			if (trigger && *trigger && serial % 30 == 0 && std::remove(trigger) == 0)
-				g_dumpForce = std::max<uint32_t>(g_dumpForce, 2);
+				g_dumpForce = std::max<uint32_t>(g_dumpForce, runFields);
 			if (serial == 0 || (serial % every != 0 && g_dumpForce == 0))
 				return;
 			if (g_dumpForce)
 				g_dumpForce--;
+			// Where each eye's fovea was for this field (foveation's image checks).
+			std::fprintf(stderr, "[vr-dump] field %u: fovea state %d, left %.2f, %.2f degrees, right %.2f, %.2f, full within %.1f, 1/%.1f past %.1f\n", serial,
+				g_foveaState, std::atan(g_foveaC[0][0]) * 57.29578, std::atan(g_foveaC[0][1]) * 57.29578, std::atan(g_foveaC[1][0]) * 57.29578,
+				std::atan(g_foveaC[1][1]) * 57.29578, g_foveaShape[0], g_foveaShape[2], g_foveaShape[0] + g_foveaShape[1]);
 			for (int e = 0; e < 2; e++)
 			{
 				GSTexture* t = g_eyeTex[e];
@@ -682,12 +861,13 @@ namespace pcsx2gs::stereo
 		}
 	}
 
-	void SetEyes(const EyePose eyes[2])
+	void SetEyes(const EyePose eyes[2], const Gaze* gaze)
 	{
 		std::lock_guard<std::mutex> lock(g_inputMutex);
 		g_eyes[0] = eyes[0];
 		g_eyes[1] = eyes[1];
 		g_eyesSet = true;
+		g_gaze = gaze ? *gaze : Gaze{};
 		// Where the head looks, as a turn of the game camera's own heading (the same RotY convention camera.cpp turns
 		// it with): the head's forward in the leveled frame, its yaw about up and its pitch. OpenXR: -z forward, +y up.
 		const float* q = eyes[0].orientation;
@@ -1840,23 +2020,39 @@ namespace pcsx2gs::stereo
 		return g_fovDraw && (eyes & (1 << g_eye)) != 0;
 	}
 
-	bool FoveaFrame(int eye, float tan[4], float proj[4])
+	bool GazeFoveation()
+	{
+		static const bool on = []() {
+			const char* v = std::getenv("PS2X_VR_GAZE_FOVEATION");
+			return !(v && *v && std::atoi(v) <= 0);
+		}();
+		return on;
+	}
+
+	bool FoveaFrame(int eye, Fovea& f)
 	{
 		// The eye's tangents as the layer shows the picture (identity mode stretches the game's own picture over them).
 		const EyePose& p = g_used[eye & 1];
 		if (g_mode.load(std::memory_order_relaxed) == Off || !g_fovProj.valid || !(g_fovProj.hw > 0) || !(g_fovProj.hh > 0) ||
 			!(p.tan_right > p.tan_left) || !(p.tan_up > p.tan_down))
 			return false;
-		tan[0] = p.tan_left;
-		tan[1] = p.tan_right;
-		tan[2] = p.tan_up;
-		tan[3] = p.tan_down;
-		proj[0] = static_cast<float>(g_fovProj.pcx);
-		proj[1] = static_cast<float>(g_fovProj.pcy);
-		proj[2] = static_cast<float>(g_fovProj.hw);
-		proj[3] = static_cast<float>(g_fovProj.hh);
+		f.tan[0] = p.tan_left;
+		f.tan[1] = p.tan_right;
+		f.tan[2] = p.tan_up;
+		f.tan[3] = p.tan_down;
+		f.proj[0] = static_cast<float>(g_fovProj.pcx);
+		f.proj[1] = static_cast<float>(g_fovProj.pcy);
+		f.proj[2] = static_cast<float>(g_fovProj.hw);
+		f.proj[3] = static_cast<float>(g_fovProj.hh);
+		f.cx = g_foveaC[eye & 1][0];
+		f.cy = g_foveaC[eye & 1][1];
+		f.inner = g_foveaShape[0];
+		f.ramp = g_foveaShape[1];
+		f.gmax = g_foveaShape[2];
+		f.state = g_foveaState;
 		return true;
 	}
+
 	bool LogFieldNow() { return g_drawLog && g_eye == 0; }
 
 	Stats GetStats()

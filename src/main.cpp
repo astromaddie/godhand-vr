@@ -461,6 +461,7 @@ namespace
         {"vr", "cinema_aspect", "PS2X_VR_CINEMA_ASPECT"},
         {"vr", "game_cameras", "PS2X_VR_GAME_CAMERAS"},
         {"vr", "foveation", "PS2X_VR_FOVEATION"},
+        {"vr", "gaze_foveation", "PS2X_VR_GAZE_FOVEATION"},
         {"video", "fightfieldofview", "KAMITE_FIGHT_FOV"},
         {"video", "cameradistance", "KAMITE_CAMERA_DISTANCE"}, // before CameraZoomOut (Oct 30): 100 - zoom out
         {"video", "camerazoomout", "KAMITE_CAMERA_ZOOM_OUT"},

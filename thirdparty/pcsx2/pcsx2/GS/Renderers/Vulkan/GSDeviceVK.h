@@ -24,6 +24,12 @@
 #include <thread>
 #include <vector>
 
+namespace pcsx2gs::stereo
+{
+	struct Fovea; // pcsx2gs (Kamite): compat/Stereo.h, VR foveation
+}
+
+
 class VKSwapChain;
 
 class GSDeviceVK final : public GSDevice
@@ -482,27 +488,41 @@ private:
 	// pcsx2gs (Kamite): the same with a fragment density map (VR foveation), when it's on.
 	VkRenderPass m_tfx_render_pass_fdm[2][2][2][3][2][2][3][3] = {};
 
-	// pcsx2gs (Kamite): each eye's fragment density map (VR foveation), one per eye and target size. Linear, host-visible
-	// R8G8 images in 32-pixel texels from the target's origin, built from the eye's projection on the CPU. Turnip reads
-	// them on the CPU too (one value per bin, at the bin's middle) when it records the pass, so a rebuild needs no copy.
+	// pcsx2gs (Kamite): each eye's fragment density map (VR foveation), per eye and target size. Linear, host-visible
+	// R8G8 images in 32-pixel texels from the target's origin, built from the eye's projection and where its fovea is
+	// on the CPU. Turnip reads them on the CPU too (one value per bin, at the bin's middle) when the pass ends, so a
+	// rebuild needs no copy. Two images each: a changed map goes into the one no open pass uses, and the switch ends
+	// the pass that used the other.
 	struct FovMap
 	{
-		VkImage image = VK_NULL_HANDLE;
-		VmaAllocation allocation = VK_NULL_HANDLE;
-		VkImageView view = VK_NULL_HANDLE;
-		u8* data = nullptr;
-		VkDeviceSize pitch = 0;
+		struct Slot
+		{
+			VkImage image = VK_NULL_HANDLE;
+			VmaAllocation allocation = VK_NULL_HANDLE;
+			VkImageView view = VK_NULL_HANDLE;
+			u8* data = nullptr;
+			VkDeviceSize pitch = 0;
+			bool ready = false; // in the density map layout
+		} slot[2];
+		int cur = 0;
 		u32 fb_w = 0, fb_h = 0, map_w = 0, map_h = 0;
 		int eye = 0;
-		float built[10] = {}; // tangents, projection (frame pixels), scale, level: what it was made for
-		bool ready = false;   // in the density map layout
+		float built[17] = {};  // tangents, projection (frame pixels), fovea centre and shape, scale, level: what it was made for
+		bool has_built = false;
+		std::vector<u8> frag;  // the fragment size per texel and axis now in use (1, 2 or 4), for the hysteresis
+		double shaded = 100.0; // the share of the frame's pixels the current map leaves as fragments
+		int logged = 0;
+		double log_at = 0;
 	};
 	std::vector<FovMap> m_fov_maps;
 	bool m_fov_enabled = false; // the extension and both features are on (stereo with PS2X_VR_FOVEATION > 0)
 	int m_fov_level = 0;
 	VkImageView m_current_fdm_view = VK_NULL_HANDLE;
-	u64 m_fov_stats[4] = {}; // foveated draws, eye-picture draws left full (not foveatable), other draws, map builds
-	void BuildFovMap(FovMap& m, const float tan[4], const float proj[4], float scale);
+	u64 m_fov_stats[5] = {}; // foveated draws, eye-picture draws left full (not foveatable), other draws, map builds, maps changed
+	double m_fov_shaded_sum = 0; // over foveated draws since the last stats line: the share of fragments their maps left
+	u64 m_fov_shaded_n = 0;
+	bool BuildFovMap(FovMap& m, const pcsx2gs::stereo::Fovea& f, float scale, std::vector<u8>& frag, double& shaded);
+	bool CreateFovSlot(FovMap& m, FovMap::Slot& s);
 	void DestroyFovMaps();
 	VkImageView FovMapForDraw(const GSHWDrawConfig& config);
 

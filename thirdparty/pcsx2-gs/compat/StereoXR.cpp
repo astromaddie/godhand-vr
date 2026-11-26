@@ -160,7 +160,7 @@ namespace pcsx2gs::stereo::xr
 	X(xrStringToPath) X(xrPathToString) X(xrCreateActionSet) X(xrDestroyActionSet) X(xrCreateAction)                   \
 	X(xrSuggestInteractionProfileBindings) X(xrAttachSessionActionSets) X(xrSyncActions) X(xrGetActionStateBoolean)    \
 	X(xrGetActionStateFloat) X(xrGetActionStateVector2f) X(xrApplyHapticFeedback) X(xrStopHapticFeedback)              \
-	X(xrGetCurrentInteractionProfile)
+	X(xrGetCurrentInteractionProfile) X(xrGetSystemProperties) X(xrCreateActionSpace) X(xrGetActionStatePose)
 
 		struct Api
 		{
@@ -205,6 +205,7 @@ namespace pcsx2gs::stereo::xr
 			std::atomic<bool> running{false}, quit{false}, should_render{false};
 			bool has_refresh = false;
 			bool has_frame_profile = false;
+			bool has_gaze = false; // XR_EXT_eye_gaze_interaction is on in the instance (gaze_foveation)
 			Eye eyes[2];
 			uint32_t w = 0, h = 0;
 			int64_t format = 0;
@@ -395,6 +396,13 @@ namespace pcsx2gs::stereo::xr
 				on.push_back("XR_VALVE_frame_controller_interaction");
 			else
 				std::fprintf(stderr, "[openxr] the runtime has no XR_VALVE_frame_controller_interaction: no controller actions\n");
+			// Eye gaze, for foveation that follows it (gaze_foveation, with foveation on).
+			const bool gaze_offered = offered(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+			x.has_gaze = gaze_offered && GazeFoveation() && Foveation() > 0;
+			if (x.has_gaze)
+				on.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+			std::fprintf(stderr, "[openxr] %s %s%s\n", XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME, gaze_offered ? "offered" : "not offered",
+				x.has_gaze ? ", enabled for gaze-steered foveation" : gaze_offered ? ", not enabled (gaze_foveation or foveation off)" : ": foveation stays fixed");
 			XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
 			std::snprintf(ci.applicationInfo.applicationName, XR_MAX_APPLICATION_NAME_SIZE, "God Hand Frame VR");
 			std::snprintf(ci.applicationInfo.engineName, XR_MAX_ENGINE_NAME_SIZE, "GHR");
@@ -417,6 +425,17 @@ namespace pcsx2gs::stereo::xr
 			si.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
 			if (!Ok(a.xrGetSystem(x.instance, &si, &x.system), "xrGetSystem"))
 				return false;
+			if (x.has_gaze)
+			{
+				XrSystemEyeGazeInteractionPropertiesEXT gp{XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
+				XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
+				sp.next = &gp;
+				const bool got = XR_SUCCEEDED(a.xrGetSystemProperties(x.instance, x.system, &sp));
+				std::fprintf(stderr, "[openxr] system %s: eye gaze interaction %s\n", sp.systemName,
+					!got ? "unknown (xrGetSystemProperties failed)" : gp.supportsEyeGazeInteraction ? "supported" : "not supported");
+				if (got && !gp.supportsEyeGazeInteraction)
+					x.has_gaze = false;
+			}
 			XrGraphicsRequirementsVulkan2KHR req{XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN2_KHR};
 			return Ok(a.get_requirements(x.instance, x.system, &req), "xrGetVulkanGraphicsRequirements2KHR");
 		}
@@ -692,16 +711,335 @@ namespace pcsx2gs::stereo::xr
 			return XR_SUCCEEDED(r);
 		}
 
-		// After the session is made, before the eye thread: the action set, the Frame profile's bindings, attached once.
+		// XR_EXT_eye_gaze_interaction: its own action set with the gaze pose, attached with the controllers' (attach works
+		// once per session), a space for the pose, and the eye thread's sample state.
+		struct GazeActions
+		{
+			XrActionSet set = XR_NULL_HANDLE;
+			XrAction pose = XR_NULL_HANDLE;
+			XrSpace space = XR_NULL_HANDLE;
+			bool attached = false;
+			// The light noise filter (eye thread): the last filtered tangents per eye.
+			bool filtered = false;
+			float ftx[2] = {}, fty[2] = {};
+			bool last_valid = false;
+			int logged = 0;
+			// Since the last summary line.
+			uint64_t frames = 0, valid = 0, aged = 0;
+			double age_ms = 0, age_max = 0, log_at = 0;
+		} g_gz;
+
+		// PS2X_VR_GAZE_TEST (diagnostic, environment only): a made-up gaze in place of the tracker's, for unattended runs
+		// (nobody wearing means no gaze). "<x>,<y>": fixed, degrees right and up of the head's forward (as tangents of a
+		// picture plane). "wander[:<ax>,<ay>[:<dwell>]]": fixations at pseudo-random points within +-ax, +-ay degrees
+		// (default 35, 30), dwell seconds each (0.5), jumping between them like saccades, with 0.3 degrees of jitter.
+		// "sweep[:<ax>,<ay>[:<period>]]": a smooth path across +-ax, +-ay (35, 30) over period seconds (4) across, and
+		// 1.618 times that up and down. "off": no valid gaze. "file:<path>": one of those read from the file, and again
+		// whenever it changes (lost until it's there). PS2X_VR_GAZE_TEST_DROP="<at>:<for>[,<at>:<for>...]": the gaze is
+		// invalid for those windows (seconds since the session started).
+		struct GazeTest
+		{
+			int mode = 0; // 0 off, 1 fixed, 2 wander, 3 sweep, 4 lost ("off" in a file)
+			float x = 0, y = 0, ax = 35, ay = 30, t = 0.5f;
+			std::vector<std::pair<double, double>> drops;
+			double t0 = 0;
+			std::string file, spec; // "file:<path>": the spec is read from there, and again whenever it changes
+			double checked = 0;
+		} g_gzt;
+
+		void ParseGazeSpec(const std::string& v)
+		{
+			g_gzt.mode = 0;
+			g_gzt.ax = 35;
+			g_gzt.ay = 30;
+			const auto args = [&](size_t from, float defT) {
+				g_gzt.t = defT;
+				if (from < v.size())
+					std::sscanf(v.c_str() + from, ":%f,%f:%f", &g_gzt.ax, &g_gzt.ay, &g_gzt.t);
+			};
+			if (v.rfind("wander", 0) == 0)
+				g_gzt.mode = 2, args(6, 0.5f);
+			else if (v.rfind("sweep", 0) == 0)
+				g_gzt.mode = 3, args(5, 4.0f);
+			else if (v.rfind("off", 0) == 0)
+				g_gzt.mode = 4;
+			else if (std::sscanf(v.c_str(), "%f,%f", &g_gzt.x, &g_gzt.y) == 2)
+				g_gzt.mode = 1;
+			g_gzt.spec = v;
+		}
+
+		// Eye thread: a file spec that changed since the last look (every 0.25 s).
+		void PollGazeFile()
+		{
+			const double now = NowS();
+			if (g_gzt.file.empty() || now - g_gzt.checked < 0.25)
+				return;
+			g_gzt.checked = now;
+			std::FILE* f = std::fopen(g_gzt.file.c_str(), "rb");
+			if (!f)
+				return;
+			char buf[128] = {};
+			const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+			std::fclose(f);
+			std::string v(buf, n);
+			while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' '))
+				v.pop_back();
+			if (v != g_gzt.spec)
+			{
+				ParseGazeSpec(v);
+				std::fprintf(stderr, "[vr-gaze] injected gaze now %s (mode %d)\n", v.c_str(), g_gzt.mode);
+			}
+		}
+
+		void ParseGazeTest()
+		{
+			g_gzt = GazeTest{};
+			const std::string v = Env("PS2X_VR_GAZE_TEST", "");
+			if (v.empty() || v == "0")
+				return;
+			g_gzt.t0 = NowS();
+			if (v.rfind("file:", 0) == 0)
+			{
+				g_gzt.file = v.substr(5);
+				g_gzt.mode = 4; // lost until the file says otherwise
+				g_gzt.spec = "off";
+			}
+			else
+				ParseGazeSpec(v);
+			const std::string d = Env("PS2X_VR_GAZE_TEST_DROP", "");
+			for (size_t p = 0; p < d.size();)
+			{
+				double at = 0, len = 0;
+				if (std::sscanf(d.c_str() + p, "%lf:%lf", &at, &len) == 2)
+					g_gzt.drops.push_back({at, len});
+				const size_t c = d.find(',', p);
+				p = c == std::string::npos ? d.size() : c + 1;
+			}
+			std::fprintf(stderr, "[vr-gaze] injected gaze (diagnostic): %s, %zu dropout window(s)\n", v.c_str(), g_gzt.drops.size());
+		}
+
+		// The injected gaze at time t: false inside a dropout window. Degrees right and up.
+		bool InjectedGaze(double t, double& dx, double& dy)
+		{
+			const double s = t - g_gzt.t0;
+			if (g_gzt.mode == 4)
+				return false;
+			for (const auto& [at, len] : g_gzt.drops)
+				if (s >= at && s < at + len)
+					return false;
+			const auto hash = [](uint64_t k) {
+				k ^= k >> 33;
+				k *= 0xff51afd7ed558ccdull;
+				k ^= k >> 33;
+				k *= 0xc4ceb9fe1a85ec53ull;
+				k ^= k >> 33;
+				return static_cast<double>(k & 0xFFFFFF) / static_cast<double>(0xFFFFFF); // 0..1
+			};
+			if (g_gzt.mode == 1)
+			{
+				dx = g_gzt.x;
+				dy = g_gzt.y;
+			}
+			else if (g_gzt.mode == 2)
+			{
+				const uint64_t k = static_cast<uint64_t>(std::max(0.0, s) / std::max(0.05f, g_gzt.t));
+				dx = (2 * hash(k * 2 + 1) - 1) * g_gzt.ax;
+				dy = (2 * hash(k * 2 + 2) - 1) * g_gzt.ay;
+				const uint64_t j = static_cast<uint64_t>(s * 90.0);
+				dx += (hash(j * 2 + 77) - 0.5) * 0.6;
+				dy += (hash(j * 2 + 78) - 0.5) * 0.6;
+			}
+			else
+			{
+				const double w = 2 * 3.14159265358979 * s / std::max(0.2f, g_gzt.t);
+				dx = g_gzt.ax * std::sin(w);
+				dy = g_gzt.ay * std::sin(w / 1.618);
+			}
+			return true;
+		}
+
+		// v rotated by q (or by its inverse).
+		void Rotate(const XrQuaternionf& q, const double v[3], double out[3], bool inverse)
+		{
+			const double qx = inverse ? -q.x : q.x, qy = inverse ? -q.y : q.y, qz = inverse ? -q.z : q.z, qw = q.w;
+			const double tx = 2 * (qy * v[2] - qz * v[1]), ty = 2 * (qz * v[0] - qx * v[2]), tz = 2 * (qx * v[1] - qy * v[0]);
+			out[0] = v[0] + qw * tx + (qy * tz - qz * ty);
+			out[1] = v[1] + qw * ty + (qz * tx - qx * tz);
+			out[2] = v[2] + qw * tz + (qx * ty - qy * tx);
+		}
+
+		// Eye thread, with each frame's eye views: where the eyes look at display time t (0: no time to locate at, the
+		// paced standby frames), as each eye's picture tangents. The tracker's gaze pose is located in the same space as
+		// the views. Its direction goes into each eye's own frame, ignoring vergence (the eyes' different positions).
+		// Light noise filtering: a one-pole filter per frame (0.6 of the way to each new sample), skipped for jumps over
+		// 4 degrees (saccades) so it doesn't add lag where it matters.
+		Gaze ReadGaze(const XrView views[2], XrTime t)
+		{
+			Gaze g;
+			GazeActions& z = g_gz;
+			double dir[3] = {0, 0, -1}; // in the views' space
+			bool valid = false;
+			double age = -1;
+			PollGazeFile();
+			if (g_gzt.mode)
+			{
+				double dx = 0, dy = 0;
+				valid = InjectedGaze(NowS(), dx, dy);
+				const double h[3] = {std::tan(dx * 3.14159265358979 / 180.0), std::tan(dy * 3.14159265358979 / 180.0), -1.0};
+				Rotate(views[0].pose.orientation, h, dir, false);
+				g.injected = true;
+			}
+			else if (z.attached && t)
+			{
+				XrActionStatePose ps{XR_TYPE_ACTION_STATE_POSE};
+				XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+				gi.action = z.pose;
+				XrEyeGazeSampleTimeEXT st{XR_TYPE_EYE_GAZE_SAMPLE_TIME_EXT};
+				XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+				loc.next = &st;
+				if (XR_SUCCEEDED(a.xrGetActionStatePose(x.session, &gi, &ps)) && ps.isActive &&
+					XR_SUCCEEDED(a.xrLocateSpace(z.space, x.play, t, &loc)) && (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
+					(loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT))
+				{
+					const double f[3] = {0, 0, -1};
+					Rotate(loc.pose.orientation, f, dir, false);
+					valid = true;
+					if (st.time > 0)
+						age = static_cast<double>(t - st.time) * 1e-6;
+				}
+			}
+			if (valid)
+			{
+				for (int e = 0; e < 2; e++)
+				{
+					double d[3];
+					Rotate(views[e].pose.orientation, dir, d, true);
+					if (!(-d[2] > 0.2))
+					{
+						valid = false;
+						break;
+					}
+					g.tx[e] = static_cast<float>(d[0] / -d[2]);
+					g.ty[e] = static_cast<float>(d[1] / -d[2]);
+				}
+			}
+			g.valid = valid;
+			if (valid)
+			{
+				const double jump = z.filtered ? std::hypot(std::atan(g.tx[0]) - std::atan(z.ftx[0]), std::atan(g.ty[0]) - std::atan(z.fty[0])) : 1.0;
+				for (int e = 0; e < 2; e++)
+				{
+					if (z.filtered && jump < 4.0 / 57.29578)
+					{
+						z.ftx[e] += 0.6f * (g.tx[e] - z.ftx[e]);
+						z.fty[e] += 0.6f * (g.ty[e] - z.fty[e]);
+					}
+					else
+					{
+						z.ftx[e] = g.tx[e];
+						z.fty[e] = g.ty[e];
+					}
+					g.tx[e] = z.ftx[e];
+					g.ty[e] = z.fty[e];
+				}
+			}
+			z.filtered = valid;
+			// The log: changes of validity (the first 40), and every 10 s how often it was valid and how old the samples were.
+			const double now = NowS();
+			z.frames++;
+			z.valid += valid;
+			if (age >= 0)
+			{
+				z.aged++;
+				z.age_ms += age;
+				z.age_max = std::max(z.age_max, age);
+			}
+			if (valid != z.last_valid && z.logged < 40)
+			{
+				z.logged++;
+				std::fprintf(stderr, "[vr-gaze] gaze %s%s (left eye %.1f, %.1f degrees)\n", valid ? "valid" : "lost", g.injected ? " (injected)" : "",
+					std::atan(g.tx[0]) * 57.29578, std::atan(g.ty[0]) * 57.29578);
+			}
+			z.last_valid = valid;
+			if (now - z.log_at > 10.0)
+			{
+				if (z.log_at > 0 && (z.attached || g_gzt.mode))
+					std::fprintf(stderr, "[vr-gaze] last %.0f s: gaze valid in %llu of %llu eye frames%s; sample age %.1f ms average, %.1f max (%llu samples timed)\n",
+						now - z.log_at, static_cast<unsigned long long>(z.valid), static_cast<unsigned long long>(z.frames),
+						g_gzt.mode ? " (injected)" : "", z.aged ? z.age_ms / z.aged : 0.0, z.age_max, static_cast<unsigned long long>(z.aged));
+				z.log_at = now;
+				z.frames = z.valid = z.aged = 0;
+				z.age_ms = z.age_max = 0;
+			}
+			return g;
+		}
+
+		bool MakePadActions();
+		bool MakeGazeActions();
+
+		// After the session is made, before the eye thread: the gaze's action set (when the extension's on) and the
+		// controllers', attached together once.
 		void CreatePadActions()
 		{
-			if (!x.has_frame_profile)
+			const bool pad = x.has_frame_profile && MakePadActions();
+			const bool gaze = x.has_gaze && MakeGazeActions();
+			XrActionSet sets[2];
+			uint32_t n = 0;
+			if (pad)
+				sets[n++] = g_act.set;
+			if (gaze)
+				sets[n++] = g_gz.set;
+			if (!n)
 				return;
+			XrSessionActionSetsAttachInfo at{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+			at.countActionSets = n;
+			at.actionSets = sets;
+			const bool attached = Ok(a.xrAttachSessionActionSets(x.session, &at), "xrAttachSessionActionSets");
+			g_act.attached = pad && attached;
+			g_act.attached_at = NowS();
+			if (x.has_frame_profile)
+				std::fprintf(stderr, "[openxr] controller actions %s\n", g_act.attached ? "attached: the controllers are the first gamepad" : "unavailable");
+			if (gaze && attached)
+			{
+				XrActionSpaceCreateInfo sci{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+				sci.action = g_gz.pose;
+				sci.poseInActionSpace.orientation.w = 1;
+				g_gz.attached = Ok(a.xrCreateActionSpace(x.session, &sci, &g_gz.space), "xrCreateActionSpace (eye gaze)");
+			}
+			if (x.has_gaze)
+				std::fprintf(stderr, "[openxr] eye gaze action %s\n", g_gz.attached ? "attached: foveation follows the gaze while it's valid" : "unavailable: fixed foveation");
+		}
+
+		bool MakeGazeActions()
+		{
+			XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
+			std::snprintf(si.actionSetName, sizeof(si.actionSetName), "gaze");
+			std::snprintf(si.localizedActionSetName, sizeof(si.localizedActionSetName), "Eye Gaze");
+			si.priority = 0;
+			if (!Ok(a.xrCreateActionSet(x.instance, &si, &g_gz.set), "xrCreateActionSet (eye gaze)"))
+				return false;
+			XrActionCreateInfo ci{XR_TYPE_ACTION_CREATE_INFO};
+			ci.actionType = XR_ACTION_TYPE_POSE_INPUT;
+			std::snprintf(ci.actionName, sizeof(ci.actionName), "gaze");
+			std::snprintf(ci.localizedActionName, sizeof(ci.localizedActionName), "Eye Gaze");
+			if (!Ok(a.xrCreateAction(g_gz.set, &ci, &g_gz.pose), "xrCreateAction (eye gaze)"))
+				return false;
+			XrActionSuggestedBinding b{g_gz.pose, ToPath("/user/eyes_ext/input/gaze_ext/pose")};
+			XrInteractionProfileSuggestedBinding s{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+			s.interactionProfile = ToPath("/interaction_profiles/ext/eye_gaze_interaction");
+			s.suggestedBindings = &b;
+			s.countSuggestedBindings = 1;
+			return Ok(a.xrSuggestInteractionProfileBindings(x.instance, &s), "suggest /interaction_profiles/ext/eye_gaze_interaction");
+		}
+
+		// The Frame profile's controller actions and bindings (attached by CreatePadActions).
+		bool MakePadActions()
+		{
 			XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
 			std::snprintf(si.actionSetName, sizeof(si.actionSetName), "gamepad");
 			std::snprintf(si.localizedActionSetName, sizeof(si.localizedActionSetName), "Gamepad");
 			if (!Ok(a.xrCreateActionSet(x.instance, &si, &g_act.set), "xrCreateActionSet"))
-				return;
+				return false;
 			g_act.hands[0] = ToPath("/user/hand/left");
 			g_act.hands[1] = ToPath("/user/hand/right");
 			const XrActionType B = XR_ACTION_TYPE_BOOLEAN_INPUT, F = XR_ACTION_TYPE_FLOAT_INPUT, V = XR_ACTION_TYPE_VECTOR2F_INPUT;
@@ -720,7 +1058,7 @@ namespace pcsx2gs::stereo::xr
 			if (!made)
 			{
 				std::fprintf(stderr, "[openxr] controller actions unavailable (an action wasn't made)\n");
-				return;
+				return false;
 			}
 			// Every path here is in tools/steam_frame/check_xr_bindings.py's component list for the Frame profile.
 			std::vector<std::pair<XrAction, const char*>> binds = {
@@ -750,18 +1088,18 @@ namespace pcsx2gs::stereo::xr
 			if (!Suggest(clicks, "with the stick clicks") && !Suggest(binds, "without the stick clicks"))
 			{
 				std::fprintf(stderr, "[openxr] controller actions unavailable (the Frame profile refused)\n");
-				return;
+				return false;
 			}
-			XrSessionActionSetsAttachInfo at{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
-			at.countActionSets = 1;
-			at.actionSets = &g_act.set;
-			g_act.attached = Ok(a.xrAttachSessionActionSets(x.session, &at), "xrAttachSessionActionSets");
-			g_act.attached_at = NowS();
-			std::fprintf(stderr, "[openxr] controller actions %s\n", g_act.attached ? "attached: the controllers are the first gamepad" : "unavailable");
+			return true;
 		}
 
 		void DestroyPadActions()
 		{
+			if (g_gz.space)
+				a.xrDestroySpace(g_gz.space);
+			if (g_gz.set)
+				a.xrDestroyActionSet(g_gz.set);
+			g_gz = GazeActions{};
 			if (g_act.set)
 				a.xrDestroyActionSet(g_act.set);
 			g_act = PadActions{};
@@ -938,7 +1276,18 @@ namespace pcsx2gs::stereo::xr
 		void SyncPad()
 		{
 			if (!g_act.attached)
+			{
+				// No controllers: the gaze alone, while input is live.
+				if (g_gz.attached && (x.state.load() == XR_SESSION_STATE_FOCUSED || x.force))
+				{
+					XrActiveActionSet gs{g_gz.set, XR_NULL_PATH};
+					XrActionsSyncInfo gi{XR_TYPE_ACTIONS_SYNC_INFO};
+					gi.countActiveActionSets = 1;
+					gi.activeActionSets = &gs;
+					a.xrSyncActions(x.session, &gi);
+				}
 				return;
+			}
 			PadLoop& p = g_pl;
 			const double now = NowS();
 			if (!p.profiles_logged && now - g_act.attached_at > 2.0)
@@ -955,10 +1304,10 @@ namespace pcsx2gs::stereo::xr
 				std::fprintf(stderr, "[vr-pad] %s\n", live ? "controllers live as the first gamepad" : "not focused: controller input ignored");
 			}
 			PadRaw raw;
-			XrActiveActionSet as{g_act.set, XR_NULL_PATH};
+			XrActiveActionSet as[2] = {{g_act.set, XR_NULL_PATH}, {g_gz.set, XR_NULL_PATH}};
 			XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
-			si.countActiveActionSets = 1;
-			si.activeActionSets = &as;
+			si.countActiveActionSets = g_gz.attached ? 2 : 1; // the gaze syncs with the controllers, in one call
+			si.activeActionSets = as;
 			if (live && a.xrSyncActions(x.session, &si) == XR_SUCCESS)
 				ReadActions(raw);
 			if (const PadRaw* s = ScriptStep(now); s && live)
@@ -1308,7 +1657,8 @@ namespace pcsx2gs::stereo::xr
 					eyes[e] = EyePose{{q.orientation.x, q.orientation.y, q.orientation.z, q.orientation.w}, {q.position.x, q.position.y, q.position.z},
 						std::tan(v[e].fov.angleLeft), std::tan(v[e].fov.angleRight), std::tan(v[e].fov.angleUp), std::tan(v[e].fov.angleDown)};
 				}
-				SetEyes(eyes);
+				const Gaze gaze = ReadGaze(v, 0); // standby: nothing to locate the tracker at (an injected gaze still works)
+				SetEyes(eyes, &gaze);
 				Pair pair;
 				{
 					std::lock_guard<std::mutex> lock(x.pair_mutex);
@@ -1394,7 +1744,9 @@ namespace pcsx2gs::stereo::xr
 							{p.position.x, p.position.y, p.position.z}, std::tan(views[e].fov.angleLeft), std::tan(views[e].fov.angleRight),
 							std::tan(views[e].fov.angleUp), std::tan(views[e].fov.angleDown)};
 					}
-					SetEyes(eyes);
+					// The gaze at the same display time as the views the field is drawn with.
+					const Gaze gaze = ReadGaze(views, fs.predictedDisplayTime);
+					SetEyes(eyes, &gaze);
 				}
 				// The pair to show, and its copies' GPU work waited for here, outside the queue lock.
 				Pair pair;
@@ -1591,7 +1943,7 @@ namespace pcsx2gs::stereo::xr
 		x.test_settings.clear();
 		x.worn_test = false;
 		for (const char* name : {"PS2X_VR_FORCE_RENDER", "PS2X_VR_FORCE_HZ", "PS2X_VR_PAD_SCRIPT", "PS2X_VR_DUMP", "PS2X_VR_DIAG_YAW",
-				 "PS2X_VR_DIAG_PITCH", "PS2X_VR_DIAG_SWING", "KAMITE_CHEATS", "KAMITE_ROOM_JUMP", "GHR_RUN_SECONDS"})
+				 "PS2X_VR_DIAG_PITCH", "PS2X_VR_DIAG_SWING", "PS2X_VR_GAZE_TEST", "KAMITE_CHEATS", "KAMITE_ROOM_JUMP", "GHR_RUN_SECONDS"})
 		{
 			const char* v = std::getenv(name);
 			if (v && *v && std::strcmp(v, "0") != 0)
@@ -1613,7 +1965,9 @@ namespace pcsx2gs::stereo::xr
 			return;
 		}
 		CreatePadActions();
+		ParseGazeTest();
 		g_pl.script = Env("PS2X_VR_PAD_SCRIPT", "");
+
 		if (!g_pl.script.empty())
 			std::fprintf(stderr, "[vr-pad] scripted controller input (diagnostic) from %s\n", g_pl.script.c_str());
 		g_paced.hz = static_cast<float>(std::atof(Env("PS2X_VR_FORCE_HZ", "0")));

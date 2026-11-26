@@ -28,6 +28,7 @@
 
 #include <bit>
 #include <chrono>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -6429,100 +6430,203 @@ void GSDeviceVK::ExternalFeedbackBarrier(GSTextureVK* tex)
 
 // pcsx2gs (Kamite): VR foveation. Each eye's picture is a planar projection over its fov tangents, and the layer shows
 // it over the same tangents, so along x at tangents (tx, ty) it holds (1 + tx^2 + ty^2) / sqrt(1 + ty^2) times the
-// pixels per radian its middle has (y likewise). Level 1 shades a fragment that many pixels wide at most (powers of
-// two, up to 4), so nowhere gets less angular density than the middle. Levels 2 and 3 let it fall below the middle's
-// too, past 30 and 25 degrees off the eye's axis. Turnip takes one map value per bin (at the bin's middle), so each
-// texel holds the finest value within PS2X_VR_FOVEATION_REACH target pixels of it (default: a sixth of the target's
-// height, half a bin at 4x, where Turnip bins a foveated 2048x1792 world pass 4 across and 3 down; more and smaller
-// bins at higher scales, so it errs fine there).
-void GSDeviceVK::BuildFovMap(FovMap& m, const float tan[4], const float proj[4], float scale)
+// pixels per radian its middle has (y likewise). A fragment that many pixels wide (powers of two, up to 4) never has
+// less angular density than the middle. On top of that the density may fall below the middle's away from the fovea
+// (stereo::FoveaFrame): full within inner degrees of its centre, then linearly down to 1 / gmax over ramp degrees.
+// The centre is the eye's axis for the fixed map and follows the gaze while it's valid.
+// Turnip takes one map value per bin (at the bin's middle), so each texel holds the finest value within half a bin of
+// it (PS2X_VR_FOVEATION_REACH "<x>[,<y>]" target pixels; by default 288x304, half the bin Turnip picks for a
+// foveated world pass).
+// The hysteresis: a texel turns finer as soon as the falloff asks for it, and coarser only once the fovea's inner
+// radius plus PS2X_VR_FOVEATION_HYST degrees (default 3) no longer reaches it, so a gaze resting near a bin's edge
+// doesn't flip the bin from field to field.
+bool GSDeviceVK::BuildFovMap(FovMap& m, const pcsx2gs::stereo::Fovea& f, float scale, std::vector<u8>& frag, double& shaded_out)
 {
-	const double tl = tan[0], tr = tan[1], tu = tan[2], td = tan[3];
-	const double pcx = proj[0], pcy = proj[1], hw = proj[2], hh = proj[3];
+	const double tl = f.tan[0], tr = f.tan[1], tu = f.tan[2], td = f.tan[3];
+	const double pcx = f.proj[0], pcy = f.proj[1], hw = f.proj[2], hh = f.proj[3];
 	// Target pixel to tangent (y up): the frame's x0 = (pcx - hw) * scale is tan left, its y0 is tan up.
 	const double kx = (tr - tl) / (2.0 * hw * scale), ky = (tu - td) / (2.0 * hh * scale);
 	const double x0 = (pcx - hw) * scale, x1 = (pcx + hw) * scale, y0 = (pcy - hh) * scale, y1 = (pcy + hh) * scale;
-	static const double reach_env = []() {
+	static const std::array<double, 2> reach_env = []() {
 		const char* v = std::getenv("PS2X_VR_FOVEATION_REACH");
-		return (v && *v) ? std::max(0.0, std::atof(v)) : -1.0;
+		std::array<double, 2> r = {-1.0, -1.0};
+		if (v && *v && std::sscanf(v, "%lf,%lf", &r[0], &r[1]) < 2)
+			r[1] = r[0];
+		return r;
 	}();
-	const double reach = reach_env >= 0.0 ? reach_env : m.fb_h / 6.0;
-	const int level = m_fov_level;
-	const auto coarse = [&](double X, double Y, double& cx, double& cy) {
-		const double tx = tl + (X - x0) * kx, ty = tu - (Y - y0) * ky;
-		const double q = 1.0 + tx * tx + ty * ty;
-		double g = 1.0;
-		if (level >= 2)
-		{
-			const double deg = std::atan(std::sqrt(tx * tx + ty * ty)) * 57.29577951308232;
-			g = (level == 2) ? 1.0 + std::clamp((deg - 30.0) / 20.0, 0.0, 1.0) : 1.0 + 3.0 * std::clamp((deg - 25.0) / 25.0, 0.0, 1.0);
-		}
-		cx = g * q / std::sqrt(1.0 + ty * ty);
-		cy = g * q / std::sqrt(1.0 + tx * tx);
-	};
-	const auto frag = [](double c) { return c >= 4.0 ? 4 : c >= 2.0 ? 2 : 1; };
-	const auto value = [](int f) { return static_cast<u8>(f == 4 ? 63 : f == 2 ? 127 : 255); }; // Turnip: 1/density, floored
-	double area = 0, shaded = 0;
-	u32 count[3][3] = {};
-	for (u32 j = 0; j < m.map_h; j++)
+	static const double hyst = []() {
+		const char* v = std::getenv("PS2X_VR_FOVEATION_HYST");
+		return (v && *v) ? std::clamp(std::atof(v), 0.0, 30.0) : 3.0;
+	}();
+	// Half of Turnip's bin for a foveated colour and depth world pass (Mesa 27.0.0-devel on the Frame, from traces):
+	// 576x608 at 4x (2048x1792, 12 bins), 576x576 at 5x (2560x2240, 20 bins). It keeps bins about 576 wide, so the
+	// larger of those halves is the default for every size.
+	double rx = 288, ry = 304;
+	if (reach_env[0] >= 0)
+		rx = reach_env[0], ry = reach_env[1];
+	const u32 W = m.map_w, H = m.map_h, N = W * H;
+	// The falloff at every texel's middle, for the inner radius and for it plus the hysteresis, per axis: the fragment
+	// width (in target pixels) that keeps the angular density there at or above what the falloff asks for.
+	const double fn = std::sqrt(1.0 + double(f.cx) * f.cx + double(f.cy) * f.cy);
+	const double fx = f.cx / fn, fy = f.cy / fn, fz = 1.0 / fn;
+	const double gmax = std::max(1.0f, f.gmax), ramp = std::max(0.01f, f.ramp);
+	std::vector<float> want(4 * N, 1e9f); // strict x, strict y, loose x, loose y
+	for (u32 j = 0; j < H; j++)
 	{
-		for (u32 i = 0; i < m.map_w; i++)
+		const double Y = (j + 0.5) * 32.0;
+		if (Y < y0 || Y > y1)
+			continue;
+		const double ty = tu - (Y - y0) * ky;
+		for (u32 i = 0; i < W; i++)
 		{
-			// The finest value over the reach round this texel, inside the frame (nothing outside it is seen).
-			const double cxm = (i + 0.5) * 32.0, cym = (j + 0.5) * 32.0;
-			const double ax0 = std::clamp(cxm - reach, x0, x1), ax1 = std::clamp(cxm + reach, x0, x1);
-			const double ay0 = std::clamp(cym - reach, y0, y1), ay1 = std::clamp(cym + reach, y0, y1);
-			double mx = 1e9, my = 1e9;
-			for (int b = 0; b <= 8; b++)
-			{
-				for (int a = 0; a <= 8; a++)
-				{
-					double cx, cy;
-					coarse(ax0 + (ax1 - ax0) * a / 8.0, ay0 + (ay1 - ay0) * b / 8.0, cx, cy);
-					mx = std::min(mx, cx);
-					my = std::min(my, cy);
-				}
-			}
-			// The axis's own closest point, if it falls inside (the coarseness is lowest there).
-			const double axX = x0 - tl / kx, axY = y0 + tu / ky;
-			if (axX >= ax0 && axX <= ax1 && axY >= ay0 && axY <= ay1)
-				mx = my = 1.0;
-			const int fx = frag(mx), fy = frag(my);
-			u8* px = m.data + m.pitch * j + 2 * i;
-			px[0] = value(fx);
-			px[1] = value(fy);
-			// What the picture keeps: texels inside the frame, weighted by their area in it.
-			const double ox = std::max(0.0, std::min(cxm + 16.0, x1) - std::max(cxm - 16.0, x0));
-			const double oy = std::max(0.0, std::min(cym + 16.0, y1) - std::max(cym - 16.0, y0));
-			area += ox * oy;
-			shaded += ox * oy / (fx * fy);
-			count[fx == 4 ? 2 : fx - 1][fy == 4 ? 2 : fy - 1]++;
+			const double X = (i + 0.5) * 32.0;
+			if (X < x0 || X > x1)
+				continue;
+			const double tx = tl + (X - x0) * kx;
+			const double q = 1.0 + tx * tx + ty * ty;
+			const double deg = std::acos(std::clamp((tx * fx + ty * fy + fz) / std::sqrt(q), -1.0, 1.0)) * 57.29577951308232;
+			const double gs = 1.0 + (gmax - 1.0) * std::clamp((deg - f.inner) / ramp, 0.0, 1.0);
+			const double gl = 1.0 + (gmax - 1.0) * std::clamp((deg - f.inner - hyst) / ramp, 0.0, 1.0);
+			const double ax = q / std::sqrt(1.0 + ty * ty), ay = q / std::sqrt(1.0 + tx * tx);
+			const u32 k = j * W + i;
+			want[k] = static_cast<float>(gs * ax);
+			want[N + k] = static_cast<float>(gs * ay);
+			want[2 * N + k] = static_cast<float>(gl * ax);
+			want[3 * N + k] = static_cast<float>(gl * ay);
 		}
 	}
-	for (int k = 0; k < 4; k++)
-		m.built[k] = tan[k];
-	for (int k = 0; k < 4; k++)
-		m.built[4 + k] = proj[k];
-	m.built[8] = scale;
-	m.built[9] = static_cast<float>(level);
-	m_fov_stats[3]++;
-	std::fprintf(stderr,
-		"[vr-fov] %s eye map %ux%u for %ux%u, level %d, reach %.0f px: tangents %.3f %.3f %.3f %.3f, frame %.0f..%.0f x %.0f..%.0f px; "
-		"texels 1x1 %u, 2x1 %u, 1x2 %u, 2x2 %u, 4x2 %u, 2x4 %u, 4x4 %u, other %u; fragments %.1f%% of the picture's pixels\n",
-		m.eye ? "right" : "left", m.map_w, m.map_h, m.fb_w, m.fb_h, level, reach, tl, tr, tu, td, x0, x1, y0, y1, count[0][0],
-		count[1][0], count[0][1], count[1][1], count[2][1], count[1][2], count[2][2],
-		m.map_w * m.map_h - count[0][0] - count[1][0] - count[0][1] - count[1][1] - count[2][1] - count[1][2] - count[2][2],
-		area > 0 ? 100.0 * shaded / area : 0.0);
+	// The finest within the reach: a separable minimum over the texels whose middles are within it.
+	const int wx = static_cast<int>(rx / 32.0 + 0.5), wy = static_cast<int>(ry / 32.0 + 0.5);
+	std::vector<float> tmp(N);
+	for (int c = 0; c < 4; c++)
+	{
+		float* p = want.data() + c * N;
+		for (u32 j = 0; j < H; j++)
+			for (u32 i = 0; i < W; i++)
+			{
+				float v = 1e9f;
+				for (int d = -wx; d <= wx; d++)
+				{
+					const int ii = static_cast<int>(i) + d;
+					if (ii >= 0 && ii < static_cast<int>(W))
+						v = std::min(v, p[j * W + ii]);
+				}
+				tmp[j * W + i] = v;
+			}
+		for (u32 j = 0; j < H; j++)
+			for (u32 i = 0; i < W; i++)
+			{
+				float v = 1e9f;
+				for (int d = -wy; d <= wy; d++)
+				{
+					const int jj = static_cast<int>(j) + d;
+					if (jj >= 0 && jj < static_cast<int>(H))
+						v = std::min(v, tmp[jj * W + i]);
+				}
+				p[j * W + i] = v;
+			}
+	}
+	const auto size = [](float c) -> u8 { return c >= 4.0f ? 4 : c >= 2.0f ? 2 : 1; };
+	frag.resize(2 * N);
+	const bool prev = m.frag.size() == frag.size();
+	double area = 0, shaded = 0;
+	for (u32 k = 0; k < N; k++)
+	{
+		for (int a = 0; a < 2; a++)
+		{
+			const u8 strict = size(want[a * N + k]), loose = size(want[(2 + a) * N + k]);
+			u8 v = strict;
+			if (prev)
+			{
+				const u8 was = m.frag[2 * k + a];
+				v = strict < was ? strict : loose > was ? loose : was;
+			}
+			frag[2 * k + a] = v;
+		}
+		const u32 i = k % W, j = k / W;
+		const double cxm = (i + 0.5) * 32.0, cym = (j + 0.5) * 32.0;
+		const double ox = std::max(0.0, std::min(cxm + 16.0, x1) - std::max(cxm - 16.0, x0));
+		const double oy = std::max(0.0, std::min(cym + 16.0, y1) - std::max(cym - 16.0, y0));
+		area += ox * oy;
+		shaded += ox * oy / (frag[2 * k] * frag[2 * k + 1]);
+	}
+	shaded_out = area > 0 ? 100.0 * shaded / area : 0.0;
+	return !prev || frag != m.frag;
+}
+
+bool GSDeviceVK::CreateFovSlot(FovMap& m, FovMap::Slot& s)
+{
+	VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = VK_FORMAT_R8G8_UNORM;
+	ici.extent = {m.map_w, m.map_h, 1};
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_LINEAR;
+	ici.usage = VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT;
+	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	ici.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+	VmaAllocationCreateInfo aci = {};
+	aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+	aci.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	VmaAllocationInfo ai = {};
+	VkResult res = vmaCreateImage(m_allocator, &ici, &aci, &s.image, &s.allocation, &ai);
+	if (res != VK_SUCCESS || !ai.pMappedData)
+	{
+		LOG_VULKAN_ERROR(res, "[vr-fov] density map vmaCreateImage failed: ");
+		s.image = VK_NULL_HANDLE;
+		return false;
+	}
+	VkImageSubresource sub = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+	VkSubresourceLayout layout = {};
+	vkGetImageSubresourceLayout(m_device, s.image, &sub, &layout);
+	s.data = static_cast<u8*>(ai.pMappedData) + layout.offset;
+	s.pitch = layout.rowPitch;
+	for (u32 j = 0; j < m.map_h; j++)
+		std::memset(s.data + s.pitch * j, 255, 2 * m.map_w); // full density until it's built
+	VkImageViewCreateInfo vci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+	vci.image = s.image;
+	vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	vci.format = VK_FORMAT_R8G8_UNORM;
+	vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+	res = vkCreateImageView(m_device, &vci, nullptr, &s.view);
+	if (res != VK_SUCCESS)
+	{
+		LOG_VULKAN_ERROR(res, "[vr-fov] density map vkCreateImageView failed: ");
+		vmaDestroyImage(m_allocator, s.image, s.allocation);
+		s.image = VK_NULL_HANDLE;
+		s.view = VK_NULL_HANDLE;
+		return false;
+	}
+	// Once: into the density map layout, outside any pass (the next OMSetRenderTargets restarts it anyway).
+	EndRenderPass();
+	VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+	b.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+	b.dstAccessMask = VK_ACCESS_FRAGMENT_DENSITY_MAP_READ_BIT_EXT;
+	b.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+	b.newLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = s.image;
+	b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+	vkCmdPipelineBarrier(GetCurrentCommandBuffer(), VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_FRAGMENT_DENSITY_PROCESS_BIT_EXT,
+		0, 0, nullptr, 0, nullptr, 1, &b);
+	s.ready = true;
+	return true;
 }
 
 void GSDeviceVK::DestroyFovMaps()
 {
 	for (FovMap& m : m_fov_maps)
 	{
-		if (m.view != VK_NULL_HANDLE)
-			vkDestroyImageView(m_device, m.view, nullptr);
-		if (m.image != VK_NULL_HANDLE)
-			vmaDestroyImage(m_allocator, m.image, m.allocation);
+		for (FovMap::Slot& s : m.slot)
+		{
+			if (s.view != VK_NULL_HANDLE)
+				vkDestroyImageView(m_device, s.view, nullptr);
+			if (s.image != VK_NULL_HANDLE)
+				vmaDestroyImage(m_allocator, s.image, s.allocation);
+		}
 	}
 	m_fov_maps.clear();
 	m_current_fdm_view = VK_NULL_HANDLE;
@@ -6537,9 +6641,13 @@ VkImageView GSDeviceVK::FovMapForDraw(const GSHWDrawConfig& config)
 	if (now - last_log > std::chrono::seconds(20))
 	{
 		last_log = now;
-		std::fprintf(stderr, "[vr-fov] draws: foveated %llu, eye picture at full density %llu, others %llu; maps built %llu\n",
+		std::fprintf(stderr, "[vr-fov] draws: foveated %llu, eye picture at full density %llu, others %llu; maps built %llu, changed %llu; "
+							 "fragments %.1f%% of the picture's pixels on average over the last 20 s of foveated draws\n",
 			static_cast<unsigned long long>(m_fov_stats[0]), static_cast<unsigned long long>(m_fov_stats[1]),
-			static_cast<unsigned long long>(m_fov_stats[2]), static_cast<unsigned long long>(m_fov_stats[3]));
+			static_cast<unsigned long long>(m_fov_stats[2]), static_cast<unsigned long long>(m_fov_stats[3]),
+			static_cast<unsigned long long>(m_fov_stats[4]), m_fov_shaded_n ? m_fov_shaded_sum / m_fov_shaded_n : 0.0);
+		m_fov_shaded_sum = 0;
+		m_fov_shaded_n = 0;
 	}
 	if (!pcsx2gs::stereo::FoveateDraw())
 	{
@@ -6547,14 +6655,14 @@ VkImageView GSDeviceVK::FovMapForDraw(const GSHWDrawConfig& config)
 		return VK_NULL_HANDLE;
 	}
 	const int eye = pcsx2gs::stereo::DrawingEye() & 1;
-	float tan[4], proj[4];
+	pcsx2gs::stereo::Fovea f;
 	const float scale = GSConfig.UpscaleMultiplier;
 	const GSVector2i size = config.rt->GetSize();
 	// Only the world pass: the eye's whole picture at its place, with depth. The full-size post passes (a draw or two
 	// each, no depth) run untiled, and a density map would force them tiled, which cost more than it saved (a load and
 	// store of the whole target each); the smaller blur buffers aren't the picture.
-	if (!config.ds || !pcsx2gs::stereo::FoveaFrame(eye, tan, proj) || !(scale > 0) || size.x + 1 < (proj[0] + proj[2]) * scale ||
-		size.y + 1 < (proj[1] + proj[3]) * scale)
+	if (!config.ds || !pcsx2gs::stereo::FoveaFrame(eye, f) || !(scale > 0) || size.x + 1 < (f.proj[0] + f.proj[2]) * scale ||
+		size.y + 1 < (f.proj[1] + f.proj[3]) * scale)
 	{
 		m_fov_stats[1]++;
 		return VK_NULL_HANDLE;
@@ -6578,74 +6686,76 @@ VkImageView GSDeviceVK::FovMapForDraw(const GSHWDrawConfig& config)
 		m.fb_h = size.y;
 		m.map_w = (m.fb_w + 31) / 32; // Turnip: texel size = fb / map rounded up to a power of two, 32 here
 		m.map_h = (m.fb_h + 31) / 32;
-		VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-		ici.imageType = VK_IMAGE_TYPE_2D;
-		ici.format = VK_FORMAT_R8G8_UNORM;
-		ici.extent = {m.map_w, m.map_h, 1};
-		ici.mipLevels = 1;
-		ici.arrayLayers = 1;
-		ici.samples = VK_SAMPLE_COUNT_1_BIT;
-		ici.tiling = VK_IMAGE_TILING_LINEAR;
-		ici.usage = VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT;
-		ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-		ici.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
-		VmaAllocationCreateInfo aci = {};
-		aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
-		aci.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-		VmaAllocationInfo ai = {};
-		VkResult res = vmaCreateImage(m_allocator, &ici, &aci, &m.image, &m.allocation, &ai);
-		if (res != VK_SUCCESS || !ai.pMappedData)
+		if (!CreateFovSlot(m, m.slot[0]) || !CreateFovSlot(m, m.slot[1]))
 		{
-			LOG_VULKAN_ERROR(res, "[vr-fov] density map vmaCreateImage failed: ");
-			m_fov_enabled = false;
-			return VK_NULL_HANDLE;
-		}
-		VkImageSubresource sub = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
-		VkSubresourceLayout layout = {};
-		vkGetImageSubresourceLayout(m_device, m.image, &sub, &layout);
-		m.data = static_cast<u8*>(ai.pMappedData) + layout.offset;
-		m.pitch = layout.rowPitch;
-		VkImageViewCreateInfo vci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-		vci.image = m.image;
-		vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-		vci.format = VK_FORMAT_R8G8_UNORM;
-		vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-		res = vkCreateImageView(m_device, &vci, nullptr, &m.view);
-		if (res != VK_SUCCESS)
-		{
-			LOG_VULKAN_ERROR(res, "[vr-fov] density map vkCreateImageView failed: ");
-			vmaDestroyImage(m_allocator, m.image, m.allocation);
+			for (FovMap::Slot& s : m.slot)
+			{
+				if (s.view != VK_NULL_HANDLE)
+					vkDestroyImageView(m_device, s.view, nullptr);
+				if (s.image != VK_NULL_HANDLE)
+					vmaDestroyImage(m_allocator, s.image, s.allocation);
+			}
 			m_fov_enabled = false;
 			return VK_NULL_HANDLE;
 		}
 		m_fov_maps.push_back(m);
 		map = &m_fov_maps.back();
 	}
-	bool same = true;
-	for (int k = 0; k < 4; k++)
-		same = same && std::fabs(map->built[k] - tan[k]) < 1e-3f && std::fabs(map->built[4 + k] - proj[k]) < 0.05f;
-	same = same && map->built[8] == scale && map->built[9] == static_cast<float>(m_fov_level);
+	const float want[17] = {f.tan[0], f.tan[1], f.tan[2], f.tan[3], f.proj[0], f.proj[1], f.proj[2], f.proj[3], f.cx, f.cy, f.inner,
+		f.ramp, f.gmax, scale, static_cast<float>(m_fov_level), static_cast<float>(f.state), 0.0f};
+	bool same = map->has_built;
+	for (int k = 0; k < 4 && same; k++)
+		same = std::fabs(map->built[k] - want[k]) < 1e-3f && std::fabs(map->built[4 + k] - want[4 + k]) < 0.05f;
+	for (int k = 8; k < 15 && same; k++)
+		same = map->built[k] == want[k];
 	if (!same)
-		BuildFovMap(*map, tan, proj, scale); // Turnip reads the map on the CPU as it records each pass: no copy
-	if (!map->ready)
 	{
-		// Once: into the density map layout, outside any pass (the next OMSetRenderTargets restarts it anyway).
-		EndRenderPass();
-		VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-		b.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-		b.dstAccessMask = VK_ACCESS_FRAGMENT_DENSITY_MAP_READ_BIT_EXT;
-		b.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
-		b.newLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
-		b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		b.image = map->image;
-		b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-		vkCmdPipelineBarrier(GetCurrentCommandBuffer(), VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_FRAGMENT_DENSITY_PROCESS_BIT_EXT,
-			0, 0, nullptr, 0, nullptr, 1, &b);
-		map->ready = true;
+		// Turnip reads the map on the CPU when it ends each pass that uses it: a changed map goes into the other image,
+		// which no open pass has (switching views below ends the pass that had it).
+		std::vector<u8> frag;
+		double shaded = 0;
+		const bool changed = BuildFovMap(*map, f, scale, frag, shaded);
+		std::memcpy(map->built, want, sizeof(want));
+		map->has_built = true;
+		m_fov_stats[3]++;
+		if (changed)
+		{
+			const int next = map->cur ^ 1;
+			FovMap::Slot& s = map->slot[next];
+			const auto value = [](u8 fr) { return static_cast<u8>(fr == 4 ? 63 : fr == 2 ? 127 : 255); }; // Turnip: 1/density, floored
+			u32 count[3][3] = {};
+			for (u32 j = 0; j < map->map_h; j++)
+				for (u32 i = 0; i < map->map_w; i++)
+				{
+					const u8 ax = frag[2 * (j * map->map_w + i)], ay = frag[2 * (j * map->map_w + i) + 1];
+					u8* px = s.data + s.pitch * j + 2 * i;
+					px[0] = value(ax);
+					px[1] = value(ay);
+					count[ax == 4 ? 2 : ax - 1][ay == 4 ? 2 : ay - 1]++;
+				}
+			map->cur = next;
+			map->frag.swap(frag);
+			map->shaded = shaded;
+			m_fov_stats[4]++;
+			const double t = std::chrono::duration<double>(now.time_since_epoch()).count();
+			if (map->logged < 12 || t - map->log_at > 5.0)
+			{
+				map->logged++;
+				map->log_at = t;
+				static const char* states[4] = {"fixed", "gaze", "held", "easing"};
+				std::fprintf(stderr,
+					"[vr-fov] %s eye map %ux%u for %ux%u, level %d, %s: centre %.1f, %.1f degrees, full within %.1f, 1/%.1f past %.1f; "
+					"tangents %.3f %.3f %.3f %.3f; texels 1x1 %u, 2x1 %u, 1x2 %u, 2x2 %u, 4x2 %u, 2x4 %u, 4x4 %u; fragments %.1f%% of the picture's pixels\n",
+					eye ? "right" : "left", map->map_w, map->map_h, map->fb_w, map->fb_h, m_fov_level, states[f.state & 3],
+					std::atan(f.cx) * 57.29578, std::atan(f.cy) * 57.29578, f.inner, f.gmax, f.inner + f.ramp, f.tan[0], f.tan[1], f.tan[2], f.tan[3],
+					count[0][0], count[1][0], count[0][1], count[1][1], count[2][1], count[1][2], count[2][2], shaded);
+			}
+		}
 	}
 	m_fov_stats[0]++;
-	return map->view;
+	m_fov_shaded_sum += map->shaded;
+	m_fov_shaded_n++;
+	return map->slot[map->cur].view;
 }
 
 void GSDeviceVK::RenderHW(GSHWDrawConfig& config)
