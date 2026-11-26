@@ -52,6 +52,15 @@ set(PS2X_ENABLE_SCCACHE OFF CACHE BOOL "" FORCE)
 if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     add_compile_options(-msse4.1)
 endif()
+# AArch64 Linux (the Steam Frame): the SSE intrinsics through sse2neon (thirdparty/sse2neon). Its shim headers go in
+# as -I, which zig searches before its own x86 builtins. -ffp-contract=off everywhere: clang contracts a*b+c into FMA by
+# default on AArch64, which x86-64 without -mfma never does, and the PS2's float results must not change.
+# PRECISE_MINMAX: minps / maxps return the second operand on NaN, as on x86.
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    include_directories(BEFORE "${CMAKE_SOURCE_DIR}/thirdparty/sse2neon/shim" "${CMAKE_SOURCE_DIR}/thirdparty/sse2neon")
+    add_compile_definitions(USE_SSE2NEON SSE2NEON_PRECISE_MINMAX=1)
+    add_compile_options(-ffp-contract=off)
+endif()
 
 # No build machine's folders in the shipped binaries (issue #22's assert showed the builder's user folder): __FILE__
 # (assert messages) relative to the repository, and GHR.exe / pcsx2gs.dll naming their .pdb without its folder.

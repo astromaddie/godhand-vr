@@ -283,6 +283,10 @@ namespace ps2_host_display
                           static_cast<double>(frames - startFrames) / seconds, presents / seconds, 100.0 * fields / 59.94,
                           worstPresentMs);
             text = line;
+            // PS2X_LOG_FPS=1: the same line in the log once a second, for runs nobody watches (Steam Frame benches).
+            static const bool logFps = [] { const char *v = std::getenv("PS2X_LOG_FPS"); return v && *v == '1'; }();
+            if (logFps)
+                std::fprintf(stderr, "[fps] %s\n", line);
             {
                 std::lock_guard<std::mutex> lock(ps2_host_display::overlayMutex);
                 lastFpsLine = line;

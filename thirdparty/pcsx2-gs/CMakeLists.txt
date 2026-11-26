@@ -14,6 +14,10 @@ set(DIRECTX_HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../directx-headers")
 
 # Flags PCSX2 builds with (cmake/BuildParameters.cmake, pcsx2/CMakeLists.txt). Exceptions stay on (PCSX2 turns them
 # off; its code does not throw, and the rest of urban.exe uses them).
+set(PCSX2GS_ARM64 OFF)
+if(NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    set(PCSX2GS_ARM64 ON)
+endif()
 add_library(pcsx2_flags INTERFACE)
 target_compile_features(pcsx2_flags INTERFACE cxx_std_20)
 if(WIN32)
@@ -43,12 +47,22 @@ else()
     set(CMAKE_CXX_VISIBILITY_PRESET hidden)
     set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
     find_package(Threads REQUIRED)
+    if(PCSX2GS_ARM64)
+        # AArch64 Linux (the Steam Frame): PCSX2's own ARM64 code from the same commit (GSVector*_arm64.h, the vixl
+        # SW-renderer code generators, arm64/AsmHelpers). 4 KB pages and 64-byte cache lines, where PCSX2's ARM64
+        # defaults are Apple's 16 KB / 128.
+        target_compile_definitions(pcsx2_flags INTERFACE
+            ENABLE_VULKAN X11_API PCSX2GS_LIBRARY OVERRIDE_HOST_PAGE_SIZE=4096 OVERRIDE_HOST_CACHE_LINE_SIZE=64
+            IMGUI_USER_CONFIG="pcsx2gs_imconfig.h")
+        target_compile_options(pcsx2_flags INTERFACE -fno-strict-aliasing -w)
+    else()
     target_compile_definitions(pcsx2_flags INTERFACE
         _M_X86=1 ENABLE_VULKAN X11_API PCSX2GS_LIBRARY
         IMGUI_USER_CONFIG="pcsx2gs_imconfig.h")
     # -msse4.1: PCSX2's single-ISA build at the port's floor (the top-level CMakeLists.txt says why). -w: PCSX2's
     # warnings stay its own, as /W0 does on Windows. No strict aliasing, as PCSX2 builds on Linux.
     target_compile_options(pcsx2_flags INTERFACE -msse4.1 -fno-strict-aliasing -w)
+    endif()
     target_include_directories(pcsx2_flags INTERFACE
         "${P}" "${P}/pcsx2" "${CMAKE_CURRENT_SOURCE_DIR}/compat"
         "${P}/3rdparty/fmt/include" "${P}/3rdparty/imgui/include" "${P}/3rdparty/xbyak"
@@ -102,11 +116,17 @@ set(GS_SOURCES
     GS/Renderers/HW/GSTextureCache.cpp GS/Renderers/SW/GSTextureCacheSW.cpp
     GS/GSBlock.cpp GS/GSLocalMemoryMultiISA.cpp GS/GSXXH.cpp GS/Renderers/Common/GSVertexTraceFMM.cpp
     GS/Renderers/HW/GSRendererHWMultiISA.cpp GS/Renderers/SW/GSDrawScanline.cpp GS/Renderers/SW/GSRasterizer.cpp
-    GS/Renderers/SW/GSRendererSW.cpp GS/Renderers/SW/GSDrawScanlineCodeGenerator.all.cpp
-    GS/Renderers/SW/GSSetupPrimCodeGenerator.all.cpp GS/Renderers/HW/GSTextureReplacements.cpp
+    GS/Renderers/SW/GSRendererSW.cpp GS/Renderers/HW/GSTextureReplacements.cpp
     GS/Renderers/Vulkan/GSDeviceVK.cpp GS/Renderers/Vulkan/GSTextureVK.cpp GS/Renderers/Vulkan/vk_mem_alloc.cpp
     GS/Renderers/Vulkan/VKBuilders.cpp GS/Renderers/Vulkan/VKLoader.cpp GS/Renderers/Vulkan/VKShaderCache.cpp
     GS/Renderers/Vulkan/VKStreamBuffer.cpp GS/Renderers/Vulkan/VKSwapChain.cpp)
+if(PCSX2GS_ARM64)
+    list(APPEND GS_SOURCES GS/Renderers/SW/GSDrawScanlineCodeGenerator.arm64.cpp
+        GS/Renderers/SW/GSSetupPrimCodeGenerator.arm64.cpp arm64/AsmHelpers.cpp)
+else()
+    list(APPEND GS_SOURCES GS/Renderers/SW/GSDrawScanlineCodeGenerator.all.cpp
+        GS/Renderers/SW/GSSetupPrimCodeGenerator.all.cpp)
+endif()
 if(WIN32)
     list(APPEND GS_SOURCES
         GS/Renderers/DX11/D3D.cpp GS/Renderers/DX11/D3D11ShaderCache.cpp GS/Renderers/DX11/GSDevice11.cpp
@@ -122,6 +142,12 @@ if(WIN32)
 endif()
 add_library(pcsx2_gs STATIC ${GS_SOURCES})
 target_link_libraries(pcsx2_gs PRIVATE pcsx2_flags)
+if(PCSX2GS_ARM64)
+    # vixl (3rdparty/vixl, BSD-3-Clause): the ARM64 assembler the SW renderer's code generators use.
+    add_subdirectory("${P}/3rdparty/vixl" "${CMAKE_CURRENT_BINARY_DIR}/vixl")
+    target_compile_options(vixl PRIVATE -w)
+    target_link_libraries(pcsx2_gs PRIVATE vixl)
+endif()
 # The Vulkan device compiles its shaders with shaderc_shared.dll at run time (shaderc.cmake builds it from source).
 include("${CMAKE_CURRENT_SOURCE_DIR}/shaderc.cmake")
 target_include_directories(pcsx2_gs PRIVATE "${KAMITE_SHADERC_INCLUDE_DIR}")

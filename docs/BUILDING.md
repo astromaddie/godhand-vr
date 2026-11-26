@@ -79,6 +79,8 @@ build/port/bin/GHR              # or: python3 -I build.py run
 - The renderer on Linux is PCSX2's Vulkan renderer (`libpcsx2gs.so`), drawn into the game window through X11 (on a
   Wayland desktop through Xwayland; the Steam Deck's Game Mode is Xwayland too). Direct3D 11 does not exist there.
 - Settings, saves and logs are in `build/port/bin`, like on Windows.
+- The Steam Frame (AArch64): the same generate steps, then a cross build with `tools/steam_frame/build.sh`
+  ([STEAM_FRAME.md](STEAM_FRAME.md)).
 
 To make the files players download (what a release attaches next to the Windows zip):
 

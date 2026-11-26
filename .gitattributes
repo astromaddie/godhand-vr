@@ -4,3 +4,6 @@
 *.png binary
 *.bin binary
 *.jpg binary
+# Shell scripts the Steam Frame build runs in Linux, also from a Windows checkout
+tools/steam_frame/** text eol=lf
+cmake/toolchains/linux-arm64-frame.cmake text eol=lf
