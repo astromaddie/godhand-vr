@@ -67,6 +67,7 @@ namespace pcsx2gs::stereo
 			bool valid = false;
 			double fx = 0, fy = 0, cx = 2048, cy = 2048;
 			Vec3 right, down, fwd; // world
+			double m[16] = {};     // the world-to-screen matrix it came from (column-major)
 		};
 
 		// Camera space -> eye space and the eye's projection into the GS frame.
@@ -85,6 +86,7 @@ namespace pcsx2gs::stereo
 		bool g_cameraSet = false;
 		uint32_t g_cameraSerial = 0;     // counts SetCamera calls
 		float g_steerYaw = 0, g_steerPitch = 0; // the turn camera.cpp gave the camera toward the head
+		bool g_cameraPlayer = true;      // the last camera was the player's (SetCamera)
 		EyePose g_eyes[2] = {};
 		bool g_eyesSet = false;
 		// GHR.ini [VR] reaches here as PS2X_VR_<KEY> (the game's ini loader sets them); "vr_settings" changes them live.
@@ -182,6 +184,14 @@ namespace pcsx2gs::stereo
 		// (vr_scene) and it holds for whole fields: the flag is read once at a field's start.
 		std::atomic<bool> g_cutsceneWanted{false};
 		bool g_fieldCinema = false;
+		int g_fieldScene = Gameplay; // Scene: the cinema's hold shows as CinemaEnding
+		// The projection of this pass's last world draw (the GS frame's centre and half size, primitive coordinates),
+		// for the eye's see-through oval.
+		struct Proj
+		{
+			bool valid = false;
+			double pcx = 0, pcy = 0, hw = 0, hh = 0;
+		} g_lastProj;
 		bool CinemaOn()
 		{
 			static const bool on = []() {
@@ -204,6 +214,8 @@ namespace pcsx2gs::stereo
 		Camera CameraFromMatrix(const float* m)
 		{
 			Camera c;
+			for (int i = 0; i < 16; i++)
+				c.m[i] = m[i];
 			const Vec3 r0{m[0], m[4], m[8]}, r1{m[1], m[5], m[9]}, r3{m[3], m[7], m[11]};
 			const double n3 = Dot(r3, r3);
 			if (!(n3 > 1e-12))
@@ -434,50 +446,6 @@ namespace pcsx2gs::stereo
 				pe[i] = xf.a[i * 3 + 0] * pc[0] + xf.a[i * 3 + 1] * pc[1] + xf.a[i * 3 + 2] * pc[2] + xf.b[i];
 		}
 
-		// A point of the game's screen (dx, dy: GS pixels from its centre; the screen is 2 * hw pixels wide) on the
-		// cinema screen, projected for the eye being drawn. shift: the eye's offset along the screen (metres), the
-		// IPD's half for the world's pictures so that far things sit far behind the screen and Gene a little behind
-		// it; 0 for 2D (letterbox, subtitles: on the screen).
-		bool CinemaPoint(double dx, double dy, double hw, double shift, double pcx, double pcy, double hh, double& X, double& Y, double& ez)
-		{
-			static const double D = std::clamp(EnvFloat("PS2X_VR_CINEMA_DISTANCE", 3.0f), 1.0f, 20.0f);
-			static const double W = std::clamp(EnvFloat("PS2X_VR_CINEMA_WIDTH", 3.6f), 0.5f, 30.0f);
-			const double m = W / (2.0 * hw);
-			const double pr[3] = {dx * m + shift, -dy * m, -D}; // recentred space, OpenXR axes (y up, -z ahead)
-			const EyePose& e = g_used[g_eye];
-			double R[9];
-			QuatMatrix(e.orientation, R);
-			const double v[3] = {pr[0] - e.position[0], pr[1] - e.position[1], pr[2] - e.position[2]};
-			double l[3];
-			for (int i = 0; i < 3; i++)
-				l[i] = R[0 * 3 + i] * v[0] + R[1 * 3 + i] * v[1] + R[2 * 3 + i] * v[2];
-			const double pe[3] = {l[0], -l[1], -l[2]}; // the eye's axes as the projection takes them: y down, z ahead
-			ez = pe[2];
-			return Project(g_xf[g_eye], pcx, pcy, hw, hh, pe, X, Y);
-		}
-
-		// The cinema screen's bounding box in this eye (scissor units), for the GS to clip a cinema draw to: the game
-		// clips to a guard band wider than its screen, and those parts would hang off the screen.
-		void CinemaClip(DrawCtx& d, double hw, double hh, double shift, double pcx, double pcy)
-		{
-			double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
-			for (int c = 0; c < 4; c++)
-			{
-				double X, Y, ez;
-				if (!CinemaPoint((c & 1) ? hw : -hw, (c & 2) ? hh : -hh, hw, shift, pcx, pcy, hh, X, Y, ez))
-					return; // a corner off the eye's frame: no clip (the screen fills the view)
-				x0 = std::min(x0, X);
-				x1 = std::max(x1, X);
-				y0 = std::min(y0, Y);
-				y1 = std::max(y1, Y);
-			}
-			d.clip = true;
-			d.clip_rect[0] = std::clamp(static_cast<int>(std::floor(x0 - d.ofx / 16.0)), 0, 2047);
-			d.clip_rect[1] = std::clamp(static_cast<int>(std::floor(y0 - d.ofy / 16.0)), 0, 2047);
-			d.clip_rect[2] = std::clamp(static_cast<int>(std::ceil(x1 - d.ofx / 16.0)), 0, 2047);
-			d.clip_rect[3] = std::clamp(static_cast<int>(std::ceil(y1 - d.ofy / 16.0)), 0, 2047);
-		}
-
 		void Store(int eye, const Touched& t)
 		{
 			GSTextureCache::Target* target = g_texture_cache ? g_texture_cache->GetExactTarget(t.bp, t.bw, t.type, t.bp + 1) : nullptr;
@@ -521,6 +489,10 @@ namespace pcsx2gs::stereo
 			if (!dir || !*dir)
 				return;
 			const uint32_t serial = g_serial.load(std::memory_order_relaxed);
+			// PS2X_VR_DUMP_TRIGGER=<file>: a run script creates it to dump the next two fields (checked every 30).
+			static const char* trigger = std::getenv("PS2X_VR_DUMP_TRIGGER");
+			if (trigger && *trigger && serial % 30 == 0 && std::remove(trigger) == 0)
+				g_dumpForce = std::max<uint32_t>(g_dumpForce, 2);
 			if (serial == 0 || (serial % every != 0 && g_dumpForce == 0))
 				return;
 			if (g_dumpForce)
@@ -618,9 +590,189 @@ namespace pcsx2gs::stereo
 
 	void SetCutscene(bool on) { g_cutsceneWanted.store(on, std::memory_order_relaxed); }
 
-	void SetCamera(const float m[16], float steer_yaw, float steer_pitch)
+	CinemaScreen Cinema()
+	{
+		// GHR.ini [VR] cinema_distance and cinema_width; 4:3, as the game is shown on a TV.
+		static const CinemaScreen c{std::clamp(EnvFloat("PS2X_VR_CINEMA_DISTANCE", 3.0f), 1.0f, 20.0f),
+			std::clamp(EnvFloat("PS2X_VR_CINEMA_WIDTH", 3.6f), 0.5f, 30.0f), 0.75f};
+		return c;
+	}
+
+	namespace
+	{
+		// 4x4 inverse (row-major), false when singular.
+		bool Invert4(const double* m, double* out)
+		{
+			double a[4][8];
+			for (int r = 0; r < 4; r++)
+				for (int c = 0; c < 4; c++)
+				{
+					a[r][c] = m[r * 4 + c];
+					a[r][c + 4] = r == c ? 1.0 : 0.0;
+				}
+			for (int c = 0; c < 4; c++)
+			{
+				int p = c;
+				for (int r = c + 1; r < 4; r++)
+					if (std::fabs(a[r][c]) > std::fabs(a[p][c]))
+						p = r;
+				if (!(std::fabs(a[p][c]) > 1e-30))
+					return false;
+				if (p != c)
+					for (int k = 0; k < 8; k++)
+						std::swap(a[c][k], a[p][k]);
+				const double inv = 1.0 / a[c][c];
+				for (int k = 0; k < 8; k++)
+					a[c][k] *= inv;
+				for (int r = 0; r < 4; r++)
+					if (r != c && a[r][c] != 0.0)
+					{
+						const double f = a[r][c];
+						for (int k = 0; k < 8; k++)
+							a[r][k] -= f * a[c][k];
+					}
+			}
+			for (int r = 0; r < 4; r++)
+				for (int c = 0; c < 4; c++)
+				{
+					out[r * 4 + c] = a[r][c + 4];
+					if (!std::isfinite(out[r * 4 + c]))
+						return false;
+				}
+			return true;
+		}
+		void Apply4(const double* m, const double* p, double* out) // row-major m times (p, 1)
+		{
+			for (int i = 0; i < 4; i++)
+				out[i] = m[i * 4 + 0] * p[0] + m[i * 4 + 1] * p[1] + m[i * 4 + 2] * p[2] + m[i * 4 + 3];
+		}
+	}
+
+	bool EyeSeeThrough(float& cx, float& cy, float& rx, float& ry, float& start, float eye[3], float inverse[16], const float centre[3])
+	{
+		// GS thread, inside a draw of this pass: the eye being drawn, the field's camera, the last world draw's frame.
+		if (g_mode.load(std::memory_order_relaxed) != Full || g_fieldCinema || !g_fieldStarted || !g_cam.valid || !g_lastProj.valid)
+			return false;
+		const EyeXf& xf = g_xf[g_eye];
+		if (!xf.valid || xf.game_projection)
+			return false;
+		const Camera& c = g_cam;
+		// The eye's world-to-screen matrix, row-major, as PrepareDraw re-projects a world vertex: the camera-space point
+		// from the game's matrix M (x = (Xh - cx Wh) / fx, y likewise, z = Wh), the eye's p_e = A p_c + b, its screen
+		// X = pcx + sx (x/z - mx), Y likewise, and the depth Z' = Z Q'/Q = Zh / z_e, so the depth row is M's own.
+		const auto row = [&](int i, double* r) {
+			for (int k = 0; k < 4; k++)
+				r[k] = c.m[k * 4 + i];
+		};
+		double R[4][4];
+		for (int i = 0; i < 4; i++)
+			row(i, R[i]);
+		double P[3][4]; // camera-space rows (affine in world)
+		for (int k = 0; k < 4; k++)
+		{
+			P[0][k] = (R[0][k] - c.cx * R[3][k]) / c.fx;
+			P[1][k] = (R[1][k] - c.cy * R[3][k]) / c.fy;
+			P[2][k] = R[3][k];
+		}
+		double E[3][4]; // eye-space rows
+		for (int i = 0; i < 3; i++)
+			for (int k = 0; k < 4; k++)
+				E[i][k] = xf.a[i * 3 + 0] * P[0][k] + xf.a[i * 3 + 1] * P[1][k] + xf.a[i * 3 + 2] * P[2][k] + (k == 3 ? xf.b[i] : 0.0);
+		const Proj& pj = g_lastProj;
+		const double mx = 0.5 * (xf.tr + xf.tl), sx = pj.hw / (0.5 * (xf.tr - xf.tl));
+		const double my = -0.5 * (xf.tu + xf.td), sy = pj.hh / (0.5 * (xf.tu - xf.td));
+		double Me[16];
+		for (int k = 0; k < 4; k++)
+		{
+			Me[0 * 4 + k] = sx * E[0][k] + (pj.pcx - sx * mx) * E[2][k];
+			Me[1 * 4 + k] = sy * E[1][k] + (pj.pcy - sy * my) * E[2][k];
+			Me[2 * 4 + k] = R[2][k];
+			Me[3 * 4 + k] = E[2][k];
+		}
+		double inv[16];
+		if (!Invert4(Me, inv))
+			return false;
+		// The oval: its flat centre is a point at Gene's depth (the game's inverse, with the depth Gene's middle has in
+		// the game's own view), seen from the eye; the radii scale by the eye's pixels per metre there over the flat's.
+		double flatInv[16], flat[16];
+		for (int i = 0; i < 16; i++)
+			flatInv[i] = inverse[i];
+		if (!Invert4(flatInv, flat))
+			return false;
+		const double g[3] = {centre[0], centre[1], centre[2]};
+		double gh[4];
+		Apply4(flat, g, gh);
+		if (!(gh[3] > 0.05))
+			return false;
+		const double sp[3] = {cx, cy, gh[2] / gh[3]};
+		double wh[4];
+		Apply4(flatInv, sp, wh);
+		if (!(std::fabs(wh[3]) > 1e-12))
+			return false;
+		const double w[3] = {wh[0] / wh[3], wh[1] / wh[3], wh[2] / wh[3]};
+		double eh[4];
+		Apply4(Me, w, eh);
+		if (!(eh[3] > 0.05))
+			return false;
+		// One metre across the flat view at that point, in both pictures.
+		const double side[3] = {w[0] + c.right.x, w[1] + c.right.y, w[2] + c.right.z};
+		double fs[4], es[4];
+		Apply4(flat, side, fs);
+		Apply4(Me, side, es);
+		if (!(fs[3] > 0.05) || !(es[3] > 0.05))
+			return false;
+		double fw[4];
+		Apply4(flat, w, fw);
+		const double flatPerM = std::hypot(fs[0] / fs[3] - fw[0] / fw[3], fs[1] / fs[3] - fw[1] / fw[3]);
+		const double eyePerM = std::hypot(es[0] / es[3] - eh[0] / eh[3], es[1] / es[3] - eh[1] / eh[3]);
+		if (!(flatPerM > 1e-6) || !(eyePerM > 1e-6))
+			return false;
+		const double k = eyePerM / flatPerM;
+		// The flat oval's height is in the flat picture's pixels at its x scale; the eye's pixels aren't the same shape.
+		const double kyx = (sy / sx) / (c.fy / c.fx);
+		// The eye in the world: where p_e = 0.
+		double eyeWorld[3] = {};
+		{
+			double Einv[16], E4[16] = {E[0][0], E[0][1], E[0][2], E[0][3], E[1][0], E[1][1], E[1][2], E[1][3], E[2][0], E[2][1], E[2][2],
+									  E[2][3], 0, 0, 0, 1};
+			if (!Invert4(E4, Einv))
+				return false;
+			for (int i = 0; i < 3; i++)
+				eyeWorld[i] = Einv[i * 4 + 3];
+		}
+		const double dFlat = std::sqrt((g[0] - eye[0]) * (g[0] - eye[0]) + (g[1] - eye[1]) * (g[1] - eye[1]) + (g[2] - eye[2]) * (g[2] - eye[2]));
+		const double dEye = std::sqrt((g[0] - eyeWorld[0]) * (g[0] - eyeWorld[0]) + (g[1] - eyeWorld[1]) * (g[1] - eyeWorld[1]) +
+									  (g[2] - eyeWorld[2]) * (g[2] - eyeWorld[2]));
+		// The log, once 600 fields: the oval per eye (PS2X_VR_DUMP also dumps the field it first comes on in).
+		static uint32_t loggedAt[2] = {}, lastOn = 0;
+		const uint32_t serial = g_serial.load(std::memory_order_relaxed);
+		if (serial - lastOn > 600)
+			g_dumpForce = std::max<uint32_t>(g_dumpForce, 2);
+		lastOn = serial;
+		static const uint32_t logEvery = std::getenv("PS2X_VR_DUMP") ? 30u : 600u; // dumped fields come on multiples of 30
+		if (serial - loggedAt[g_eye] >= logEvery || loggedAt[g_eye] == 0)
+		{
+			loggedAt[g_eye] = std::max<uint32_t>(serial, 1);
+			std::fprintf(stderr, "[vr] see-through eye %d field %u: flat oval %.1f %.1f r %.1f %.1f -> eye %.1f %.1f r %.1f %.1f, start %.2f -> %.2f\n", g_eye,
+				serial, cx - pj.pcx, cy - pj.pcy, rx, ry, eh[0] / eh[3] - pj.pcx, eh[1] / eh[3] - pj.pcy, rx * k, ry * k * kyx, start,
+				start + (dEye - dFlat));
+		}
+		cx = static_cast<float>(eh[0] / eh[3]);
+		cy = static_cast<float>(eh[1] / eh[3]);
+		rx = static_cast<float>(rx * k);
+		ry = static_cast<float>(ry * k * kyx);
+		start = static_cast<float>(start + (dEye - dFlat));
+		for (int i = 0; i < 3; i++)
+			eye[i] = static_cast<float>(eyeWorld[i]);
+		for (int i = 0; i < 16; i++)
+			inverse[i] = static_cast<float>(inv[i]);
+		return std::isfinite(cx + cy + rx + ry + start);
+	}
+
+	void SetCamera(const float m[16], float steer_yaw, float steer_pitch, bool player)
 	{
 		std::lock_guard<std::mutex> lock(g_inputMutex);
+		g_cameraPlayer = player;
 		std::memcpy(g_cameraM, m, sizeof(g_cameraM));
 		g_cameraSet = true;
 		g_cameraSerial++;
@@ -671,14 +823,27 @@ namespace pcsx2gs::stereo
 			// cutscene camera immersive), so the cinema holds 8 fields after the flag goes.
 			static uint32_t hold = 0;
 			const bool wanted = g_mode.load(std::memory_order_relaxed) == Full && CinemaOn() && g_cutsceneWanted.load(std::memory_order_relaxed);
-			hold = wanted ? 8u : (hold ? hold - 1u : 0u);
-			const bool cinema = wanted || hold > 0;
+			// Another camera than the player's (the death camera, the Continue screen) is a camera cut: the cinema too,
+			// once it has drawn two fields running (a lone field of another camera between player fields is noise).
+			static uint32_t other = 0;
+			bool otherCamera;
+			{
+				std::lock_guard<std::mutex> lock(g_inputMutex);
+				otherCamera = g_cameraSet && !g_cameraPlayer;
+			}
+			other = otherCamera ? other + 1u : 0u;
+			const bool cut = g_mode.load(std::memory_order_relaxed) == Full && CinemaOn() && other >= 2;
+			const bool wantedOrCut = wanted || cut;
+			hold = wantedOrCut ? 8u : (hold ? hold - 1u : 0u);
+			const bool cinema = wantedOrCut || hold > 0;
 			if (cinema != g_fieldCinema)
 				g_dumpForce = 3; // PS2X_VR_DUMP: this field's eyes and the next two
 			if (cinema != g_fieldCinema)
 				std::fprintf(stderr, "[vr] scene: %s from field %u\n", cinema ? "cutscene, on the cinema screen" : "gameplay, immersive",
 					g_serial.load(std::memory_order_relaxed) + 1);
 			g_fieldCinema = cinema;
+			g_fieldScene = !cinema ? Gameplay : wantedOrCut ? CinemaScene : CinemaEnding;
+			g_lastProj.valid = false;
 			static const uint32_t logEvery = static_cast<uint32_t>(EnvFloat("PS2X_VR_DRAWLOG", 0.0f));
 			g_drawLog = logEvery && (g_serial.load(std::memory_order_relaxed) + 1) % logEvery == 0;
 		}
@@ -1058,6 +1223,7 @@ namespace pcsx2gs::stereo
 			if (!unitQ)
 			{
 				g_passWorld++;
+				g_lastProj = Proj{true, pcx, pcy, hw, hh};
 				g_frameRect[0] = d.scax0;
 				g_frameRect[1] = d.scay0;
 				g_frameRect[2] = d.scax1 + 1;
@@ -1090,23 +1256,26 @@ namespace pcsx2gs::stereo
 				const double w = 1.0 / q;
 				const double pc[3] = {(v.XYZ.X / 16.0 - cam.cx) * w / cam.fx, (v.XYZ.Y / 16.0 - cam.cy) * w / cam.fy, w};
 				double pe[3], X, Y;
-				double q2;
 				if (g_fieldCinema)
 				{
-					// The game's view from an eye the IPD apart, then that picture on the cinema screen: S, T and Q
-					// go through the screen's perspective (divided by the eye's depth to the screen point).
+					// The cinema: the game's own view and projection from an eye half the IPD to the side, in the GS
+					// frame as flat (the eye thread puts that frame on the screen). The picture moves the eye's
+					// offset along the screen too, so far things sit far behind it rather than on it.
+					static const EyeXf game = []() {
+						EyeXf g;
+						g.valid = true;
+						return g;
+					}();
 					const double half = (g_eye == 0 ? -0.5 : 0.5) * EyeIpd();
-					const double gz = pc[2], gx = pc[0] - half;
-					double ez = 0;
-					if (!(gz > 0.05) || !CinemaPoint(cam.fx * gx / gz, cam.fy * pc[1] / gz, hw, half, pcx, pcy, hh, X, Y, ez) || !(ez > 0.05))
+					const double pcs[3] = {pc[0] - half, pc[1], pc[2]};
+					Eye(game, pcs, pe);
+					if (!Project(game, pcx, pcy, hw, hh, pe, X, Y))
 					{
 						bad[i] = 1;
 						anyBad = true;
 						continue;
 					}
-					q2 = 1.0 / (gz * ez);
-					if (!d.clip)
-						CinemaClip(d, hw, hh, half, pcx, pcy);
+					X += half / (Cinema().width / (2.0 * hw)); // metres along the screen -> GS pixels
 				}
 				else
 				{
@@ -1117,8 +1286,8 @@ namespace pcsx2gs::stereo
 						anyBad = true;
 						continue;
 					}
-					q2 = 1.0 / pe[2];
 				}
+				const double q2 = 1.0 / pe[2];
 				const double r = q2 / q;
 				const double rt = q2 / v.RGBAQ.Q; // texture coordinates: against the Q they were drawn with
 				v.XYZ.X = static_cast<u16>(std::lround(X * 16.0));
@@ -1126,8 +1295,7 @@ namespace pcsx2gs::stereo
 				v.ST.S = static_cast<float>(v.ST.S * rt);
 				v.ST.T = static_cast<float>(v.ST.T * rt);
 				v.RGBAQ.Q = static_cast<float>(q2);
-				const double zq = g_fieldCinema ? 1.0 / pc[2] : q2; // the depth the eye's own view gives (the cinema: the IPD view's)
-				v.XYZ.Z = static_cast<u32>(std::clamp(unitQ ? std::llround(za + zb * zq) : std::llround(v.XYZ.Z * (zq / q)), 0ll, 0xFFFFFFll));
+				v.XYZ.Z = static_cast<u32>(std::clamp(unitQ ? std::llround(za + zb * q2) : std::llround(v.XYZ.Z * (q2 / q)), 0ll, 0xFFFFFFll));
 			}
 		}
 		else
@@ -1169,26 +1337,13 @@ namespace pcsx2gs::stereo
 			}
 			g_stats.draws_hud++;
 			LogDraw(d, "hud");
+			if (g_fieldCinema) // the cutscene's 2D (letterbox, subtitles) stays where the game drew it: on the screen
+				return;
 			const double D = std::clamp<double>(set.hud_distance, 0.3, 10.0);
 			bad.assign(d.nverts, 0);
 			for (uint32_t i = 0; i < d.nverts; i++)
 			{
 				GSVertex& v = d.verts[i];
-				if (g_fieldCinema) // the cutscene's 2D (letterbox, subtitles, fades drawn small) on the cinema screen
-				{
-					if (!d.clip)
-						CinemaClip(d, hw, hh, 0.0, pcx, pcy);
-					double X, Y, ez;
-					if (!CinemaPoint(v.XYZ.X / 16.0 - pcx, v.XYZ.Y / 16.0 - pcy, hw, 0.0, pcx, pcy, hh, X, Y, ez))
-					{
-						bad[i] = 1;
-						anyBad = true;
-						continue;
-					}
-					v.XYZ.X = static_cast<u16>(std::lround(X * 16.0));
-					v.XYZ.Y = static_cast<u16>(std::lround(Y * 16.0));
-					continue;
-				}
 				// On a plane D ahead in the leveled frame (upright in front of the head, not tilted with the camera).
 				const double ph[3] = {(v.XYZ.X / 16.0 - cam.cx) * D / cam.fx, (v.XYZ.Y / 16.0 - cam.cy) * D / cam.fy, D};
 				double pc[3];
@@ -1355,7 +1510,7 @@ namespace pcsx2gs::stereo
 			const int src[4] = {static_cast<int>(g_frameRect[0] * scale), static_cast<int>(g_frameRect[1] * scale),
 				std::min(static_cast<int>(g_frameRect[2] * scale), g_eyeTex[0]->GetWidth()),
 				std::min(static_cast<int>(g_frameRect[3] * scale), g_eyeTex[0]->GetHeight())};
-			xr::SubmitEyes(g_eyeTex, src, g_used);
+			xr::SubmitEyes(g_eyeTex, src, g_used, g_fieldScene);
 		}
 		g_stream.clear();
 		g_touched.clear();
