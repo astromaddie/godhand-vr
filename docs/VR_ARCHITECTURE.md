@@ -54,9 +54,9 @@ Per-draw rules, decided in `GSState::FlushPrim` before the GS looks at the verti
 | STQ triangles with Q = 1 otherwise (the HUD writes depth; the boot logos and the title come before any world) | 2D, below |
 | Anything drawn into a target that isn't a display buffer (shadow maps, the fixed-camera passes, blur buffers) | Unchanged, identical in both eyes |
 | 2D draws sampling a buffer drawn this field or a display buffer (depth of field, bloom, copies) | Unchanged: they work on that eye's own picture |
-| Full-screen 2D draws (fades, clears) | Unchanged, except the clear (black, alpha 0, no blending), which gets alpha 0x80. The game's last pass of a field paints its fog colour (teal in Stage 1) by the frame's alpha; on the PS2 the world covers every pixel, in an eye it doesn't, and those pixels came out teal |
-| The first 2D draw of a field with no world in it, after the field drew a blurred picture into the scene (the pause menu) | Only with `PS2X_VR_PAUSE_WORLD=1`, and it doesn't work yet: each eye's last world picture should go into the scene buffer first, dimmed (`PS2X_VR_PAUSE_DIM`, 0.45), so the menu floats in front of the frozen stereo world. With it on, the pause still showed teal round the menu |
-| Other 2D draws into a display buffer (HUD, text, menus, the title) | On a plane `hud_distance` ahead of the leveled view, `hud_fov` tall (40 degrees), projected per eye. It has its own size, so the wide VR game fov doesn't stretch the HUD |
+| Full-screen 2D draws (fades, clears) | Unchanged, except a target's clear (its first full-screen draw of the pass, no blending, alpha 0), which becomes black with alpha 0x80. Each field opens with a clear in the fog teal; on the PS2 the world or a full-screen picture covers every pixel after it, in an eye it doesn't (outside the game camera's view, round a menu on the HUD plane, round the cinema screen), and those pixels came out teal. The game's own fades blend or come later in the pass and are left alone |
+| Other 2D draws into a display buffer (HUD, text, menus, the title) | On a plane `hud_distance` ahead of the leveled view, `hud_fov` tall, projected per eye. It has its own size, so the wide VR game fov doesn't stretch the HUD |
+| Any draw in a cinema field (below) | World and billboards: the game's view from an eye the IPD apart, put on the cinema screen. 2D: on the screen at zero disparity. Both clipped to the screen's rectangle with the GS scissor |
 
 The camera's intrinsics and orientation come from `km_cam_matrix` once per camera update (`vr_camera` option). The
 GS draws a frame after the EE built it, so the intrinsics can be a frame old while the fov eases between
@@ -139,19 +139,26 @@ take the controllers away from Steam Input's pad, and I can't check that without
   when focus comes back. A pause someone else set meanwhile is left alone. Forced-render runs never hold. The log says
   `[vr] headset focused` / `not focused: the game holds`.
 
-## Cutscenes (planned, not built)
+## Cutscenes: the cinema (round 5)
 
-The detection is there: GameWork flags5E4 (0x747A84) bit 0x20000000 is EVENT, "a cutscene is running", the flag the
-60 FPS mode already stands down on (`frame_patches.cpp`), and bit 0x00002000 is a movie. The plan:
-
-1. The game side sends `vr_scene cutscene=0|1` with each change of EVENT or MOVIE (a latch with 0.25 s of hysteresis).
-2. In a cutscene field the GS re-projects world draws with the `ipd` rule (the game's own camera and projection, the eye
-   64 mm apart scaled to the screen), then puts the resulting 2D picture on a plane 3 m ahead, 3.6 m wide, like the HUD
-   plane. Each eye sees its own picture on the same screen: a 3D cinema in the projection layer. 2D draws go on the
-   same plane at zero disparity, subtitles below it.
-3. The fade from black on each switch goes on a compositor quad.
-4. GHR.ini `[VR] cutscenes = cinema|immersive` (settings-standard.md), `cinema` by default; `immersive` keeps today's
-   behaviour.
+- Detection: GameWork flags5E4 (0x747A84) EVENT (0x20000000, "a cutscene is running", the flag the 60 FPS mode stands
+  down on) or MOVIE (0x2000). `frame_patches.cpp` sends `vr_scene` 1 or 0 on each change, once a game frame.
+- The GS reads the flag once at a field's first GIF record, so a field is all cinema or all immersive, in both eyes.
+  The game clears EVENT a field before its last cutscene picture: without a hold the cut out showed one field of the
+  cutscene camera immersive (a narrow card of the world). The cinema holds 8 fields after the flag goes; the first
+  immersive field after the opening cutscene is then the loading screen.
+- In a cinema field each world vertex is reconstructed in the game camera's space as always, seen from an eye 32 mm
+  left or right of the game camera with the game's own projection, and that screen point goes on a screen
+  `cinema_distance` (3 m) ahead, `cinema_width` (3.6 m) wide, at head height in the recentred space. Each eye's picture
+  is also shifted 32 mm along the screen, so far things sit far behind the screen and Gene a little behind it, rather
+  than everything popping out of it. S, T and Q go through the screen's perspective (divided by the eye's depth to the
+  screen point); Z keeps the IPD view's depth. 2D draws go on the same screen with no shift (letterbox, subtitles).
+- The game clips to a guard band wider than its screen, and those parts hung off the screen. Cinema draws are clipped
+  to the screen's bounding box in the eye with the GS scissor (`GSState::FlushPrim`; the game's scissor goes back after
+  the draw). With the head turned the screen is a trapezoid and its bounding box lets a little spill past the corners.
+- The surround is black (the opaque clear above). No compositor fade on the switches yet.
+- `cutscenes = immersive` keeps the old behaviour: cutscenes drawn like gameplay, from their own cameras.
+- Log: `[vr] scene: cutscene, on the cinema screen from field N` and `[vr] scene: gameplay, immersive from field N`.
 
 ## Settings (GHR.ini `[VR]`)
 
@@ -168,13 +175,20 @@ over the file), and both the camera hooks and the GS read those.
 | `camera_shake` | 0 | The game camera's shake in VR |
 | `game_fov` | 120 | Degrees tall of the player camera in VR (0: the game's own) |
 | `head_steer` | 1 | The player camera turns to where the head looks |
+| `cutscenes` | cinema | `cinema`: cutscenes and movies on the cinema screen. `immersive`: drawn like gameplay |
+| `cinema_distance` | 3.0 | Metres to the cinema screen |
+| `cinema_width` | 3.6 | Metres wide |
 
 None of them is written to GHR.ini unless the user adds it.
 
 ## Known limits of reconstruction
 
 - The game culls and clips to its own frustum. With the head-steered 120 degree camera the eyes are covered in the
-  fight (below); cutscene cameras keep the game's narrow fov and show black (now, not teal) outside it.
+  fight (below); what the game doesn't draw is black.
+- The port's see-through oval (walls between the camera and Gene dissolve) works from the flat camera's screen and
+  inverse matrix, so it's off in Full and ipd modes (`Bridge.cpp` GetSeeThrough). In an eye it hid a checkerboard oval
+  of the ground in front of Gene: that was the teal beside the life gauge (round 5). A per-eye oval needs the eye's
+  own world-to-screen matrix and Gene's position.
 - Draws without perspective Q (untextured 3D, if the game has any into the display buffer) can't be reconstructed
   and stay at screen depth. The dumps show which.
 - Sprites can't rotate in the GS, so HUD sprites don't counter-roll with the head.
@@ -210,6 +224,12 @@ None of them is written to GHR.ini unless the user adds it.
   gets its whole draw and transfer log printed (`[vr-watch]`), with the two fields before it, at most
   `PS2X_VR_WATCH_MAX` fields per range (20). `PS2X_VR_WATCH_TEX=<block>` triggers on a full-frame draw sampling that
   texture.
+- The draw log also gives each draw's raw PRIM, ALPHA, TEST, TEX0, FBA, FBMSK, PABE and FOGCOL.
+- `PS2X_VR_SNAP=<dir>` with `PS2X_VR_SNAP_FROM=<field>`, `PS2X_VR_SNAP_MAX=<n>` (4) and `PS2X_VR_SNAP_IDLE=<n>`: in
+  draw-logged fields, the scene (0xE00) and the display buffer before each change of pass, colour beside alpha, at the
+  GS's own resolution. IDLE also takes fields after one with no world (menus). `PS2X_VR_PROBE=x,y`: in those fields,
+  the scene's colour and depth at (x, y) and (x+1, y) before every draw (`[vr-probe]`). That's what found the oval.
+- `PS2X_VR_DUMP` also dumps the three fields from each cinema switch.
 - `PS2X_VR_PTRACE=1` lets a sampler outside the game's container attach (Yama's ptrace scope 1).
 
 ## Measured (2026-11-26, Steam Frame, forced render in standby)
@@ -259,23 +279,12 @@ the time; PCSX2 then waited 5 to 36 ms per 10 s for it and the GS thread's swapc
 
 ## Known defects
 
-- The pause menu: the menu is one full-frame 2D picture (UI textures at 0x3800, not a capture) on the HUD plane, and
-  the rest of each eye shows the fog teal. The game's pause field draws no world: it copies the scene to the display
-  buffer, clears the scene to black, runs a depth-banded blur through 0x2800 (reading the depth buffer at 0x1F00) back
-  into the scene, then draws the menu. My frozen-world paste (`PS2X_VR_PAUSE_WORLD=1`) didn't change the dumps, and I
-  ran out of time before finding out whether it never fired or something paints over it. Next: log when it fires, and
-  run a pause field's draw log in Full mode (I only have one from identity mode, run t3).
-
-- A teal smear just right of the life gauge, in both eyes (wider in the left in some dumps; a gold one in the other eye
-  behind the occlusion dither). It sits at the gauge's height wherever the camera looks, so it belongs to the HUD, not
-  the world (round 3 thought it was the blob shadow under Gene; the shadow was a separate fault and is fixed). It isn't
-  there in identity mode. The HUD draws there include bars drawn with vertex alpha 0 (`80808000`, GS 84..146 x
-  384..412); my guess is they write the frame's alpha, which the fog pass turns teal, and that the HUD plane moves them
-  off the pixels the game paints its bars on afterwards. Next: log the ALPHA, FBA and FBMSK registers for those draws
-  and dump the frame's alpha.
-- The Continue screen after Gene dies: the frozen picture behind it is drawn with unit Q and comes out as a tilted card
-  with teal round it. It needs the same frozen world rule as the pause menu.
-- Cutscenes use their own cameras, unturned, with the game's fov: the cinema above isn't built.
+- No fade from black on the cinema switches (settings-standard.md asks for one on a compositor quad).
+- The see-through oval is off in VR (above).
+- With the head turned, cinema draws can spill a little past the screen's corners (the scissor is a bounding box).
+- The pause menu and the other full-screen menus sit on the HUD plane (60 degrees tall at 1.5 m) over black. The pause
+  menu's picture (8-bit, uploaded by the game to 0x3800 every field: the panel over brick) is the whole flat screen, so
+  nothing of the game's is missing, but there's no frozen world round it.
 - No buzz on recentre, and no VR settings page yet.
 - Sprites stay axis-aligned, so HUD sprites won't counter-roll with the head.
 
@@ -291,5 +300,6 @@ the time; PCSX2 then waited 5 to 36 ms per 10 s for it and the GS thread's swapc
 | Head-steered 120 degree camera | vr-stereo, 2026-11-26 | coverage 0 to 1% in the fight with a 30 degree swing | |
 | Full game speed with the headset loop | vr-stereo, 2026-11-26 | 100% in the fight (188 s), 99.9% with 90 Hz paced eyes | |
 | Blob shadows near the camera as billboards | vr-stereo, 2026-11-26 | draw log: the clipped shadow drawn as a billboard; open-ground dumps | |
-| Frozen stereo world behind the pause menu | not working | the pause still teal with it on | |
+| No teal: opaque black clear, see-through off in VR | vr-stereo, 2026-11-26 | fight, title, pause and cutscene dumps (round 5) | |
+| Cutscene cinema, 8-field hold on the cut out | vr-stereo, 2026-11-26 | dumps across the cut in and out, `[vr] scene` log | |
 | View hold recentre, pause on focus loss | vr-stereo, 2026-11-26 | builds; not exercised unattended (needs a wearer) | |
