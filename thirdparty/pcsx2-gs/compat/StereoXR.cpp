@@ -1294,6 +1294,9 @@ namespace pcsx2gs::stereo::xr
 				next += period;
 				if (next < p0)
 					next = p0 + period;
+				// A worn frame syncs the controllers after xrWaitFrame; so does each paced one, so a pad script steps at
+				// the paced rate and the full 2 s span works with it (round 9 had to shorten the span to 0.1 s).
+				SyncPad();
 				XrView v[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
 				for (int e = 0; e < 2; e++)
 					v[e].fov = standby[e].fov;
