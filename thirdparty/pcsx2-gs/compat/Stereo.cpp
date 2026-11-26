@@ -130,16 +130,30 @@ namespace pcsx2gs::stereo
 		bool g_drawLog = false;
 		// Depth against Q in this field's world draws, Z = A + B Q (a least-squares fit): the depth of billboards drawn
 		// with Q = 1 (dust, smoke) comes from their Z through it.
+		// Both eyes' passes add the same original vertices in the same order (the fit is reset at each pass's start), so
+		// a billboard gets the same fit in both eyes. Until this field has enough world draws, the last field's fit
+		// stands in (once the field has drawn some world), the same one for both eyes.
 		double g_zn = 0, g_zq = 0, g_zz = 0, g_zqq = 0, g_zqz = 0;
-		bool ZFit(double& a, double& b)
+		double g_zPrevA = 0, g_zPrevB = 0, g_zNextA = 0, g_zNextB = 0;
+		bool g_zPrev = false, g_zNext = false;
+		bool ZFitNow(double& a, double& b)
 		{
 			const double den = g_zn * g_zqq - g_zq * g_zq;
-			if (g_zn < 6 || !(std::fabs(den) > 1e-12))
+			if (g_zn < 24 || !(std::fabs(den) > 1e-12))
 				return false;
 			b = (g_zn * g_zqz - g_zq * g_zz) / den;
 			a = (g_zz - b * g_zq) / g_zn;
 			return b > 0 && std::isfinite(a + b);
 		}
+		bool ZFit(double& a, double& b)
+		{
+			if (ZFitNow(a, b))
+				return true;
+			a = g_zPrevA;
+			b = g_zPrevB;
+			return g_zPrev && g_zn > 0; // a field with no world drawn yet (boot logos, the title) stays 2D
+		}
+		void ZReset() { g_zn = g_zq = g_zz = g_zqq = g_zqz = 0; }
 
 		std::mutex g_statsMutex;
 		Stats g_stats = {};
@@ -556,7 +570,7 @@ namespace pcsx2gs::stereo
 			g_fieldStarted = true;
 			g_startOk = g_gs_renderer->KamiteSaveState(g_start);
 			g_eye = 0;
-			g_zn = g_zq = g_zz = g_zqq = g_zqz = 0;
+			ZReset();
 			PrepareEyes();
 			static const uint32_t logEvery = static_cast<uint32_t>(EnvFloat("PS2X_VR_DRAWLOG", 0.0f));
 			g_drawLog = logEvery && (g_serial.load(std::memory_order_relaxed) + 1) % logEvery == 0;
@@ -681,16 +695,19 @@ namespace pcsx2gs::stereo
 				g_frameRect[1] = d.scay0;
 				g_frameRect[2] = d.scax1 + 1;
 				g_frameRect[3] = d.scay1 + 1;
-				if (g_eye == 0)
-					for (uint32_t i = 0; i < d.nverts; i++)
-					{
-						const double q = d.verts[i].RGBAQ.Q, z = d.verts[i].XYZ.Z;
-						g_zn += 1;
-						g_zq += q;
-						g_zz += z;
-						g_zqq += q * q;
-						g_zqz += q * z;
-					}
+				for (uint32_t i = 0; i < d.nverts; i++) // both eyes: the original vertices, before the re-projection
+				{
+					const double q = d.verts[i].RGBAQ.Q, z = d.verts[i].XYZ.Z;
+					// Only vertices in front of the camera with a real depth: clipped sky and ground triangles carry
+					// negative Q and Z near 2^24, which pull a least-squares fit far off.
+					if (!(q > 1e-4) || !(z > 0.0) || z >= 16776000.0)
+						continue;
+					g_zn += 1;
+					g_zq += q;
+					g_zz += z;
+					g_zqq += q * q;
+					g_zqz += q * z;
+				}
 			}
 			bad.assign(d.nverts, 0);
 			for (uint32_t i = 0; i < d.nverts; i++)
@@ -838,6 +855,8 @@ namespace pcsx2gs::stereo
 				Restore(1, t);
 			}
 			g_gs_renderer->KamiteLoadState(g_start);
+			g_zNext = ZFitNow(g_zNextA, g_zNextB); // the left pass's whole field: the next field's fallback
+			ZReset();
 			g_eye = 1;
 			g_replaying = true;
 			const uint32_t qwc = static_cast<uint32_t>(g_stream.size() / 16u);
@@ -898,6 +917,13 @@ namespace pcsx2gs::stereo
 		g_stream.clear();
 		g_touched.clear();
 		g_fieldStarted = false;
+		if (g_zNext)
+		{
+			g_zPrev = true;
+			g_zPrevA = g_zNextA;
+			g_zPrevB = g_zNextB;
+			g_zNext = false;
+		}
 		const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 		std::lock_guard<std::mutex> lock(g_statsMutex);
 		g_stats.replay_ms += ms;
