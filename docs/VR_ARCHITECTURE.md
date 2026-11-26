@@ -316,9 +316,46 @@ over the file), and both the camera hooks and the GS read those.
 | `cinema_width` | 3.6 | Metres wide |
 | `cinema_aspect` | auto | The screen's shape: `auto` follows the game's picture (16:9 with AspectRatio 16:9), or `4:3`, `16:9`, a number |
 | `game_cameras` | player | `player`: the game's own camera moves during play (grabs, finishers, the roulette, death) keep the player's view. `cinema`: on the cinema screen, as in rounds 6 to 8 |
+| `foveation` | 2 | Shading density across each eye's world pass (round 13). `0` off. `1` never below the middle's angular density (at 4x that changes nothing, see below). `2` down to half of it past 30 to 50 degrees off the eye's axis. `3` down to a quarter past 25 to 50 degrees: it coarsens the fighters' legs, so don't |
 
 None of them is written to GHR.ini unless the user adds it. Before round 9 `cutscenes`, `cinema_distance` and
 `cinema_width` were only read from the environment; now all of these come from the ini too.
+
+## Foveation (round 13, 2026-11-27)
+
+Each eye's picture is a planar projection over the eye's own fov tangents (about -1.66 to 1.22 across and 1.17 to
+-1.74 up and down for the left eye), and the layer shows it over the same tangents. A planar picture already spends
+more pixels per degree toward its edges: along x at tangents (tx, ty) it has (1 + tx^2 + ty^2) / sqrt(1 + ty^2) times
+the middle's (y likewise), so about 3.4 times in the corners. That's the room foveation takes.
+
+- `GSDeviceVK` gives the world pass of each eye a Vulkan fragment density map (`VK_EXT_fragment_density_map`,
+  non-subsampled targets, since PCSX2 samples its own targets afterwards). Stereo only: the extension isn't even
+  enabled without stereo, the headset's device and `foveation` above 0, so the flat title is untouched.
+- The map is one linear R8G8 image per eye and target size, 32-pixel texels, written on the CPU from the eye's
+  tangents and the frame the last world draw used (`stereo::FoveaFrame`). Turnip reads it on the CPU too, one value
+  per bin at the bin's middle, when it records the pass; so a rebuild needs no copy, and each texel holds the finest
+  value within half a bin of it (`PS2X_VR_FOVEATION_REACH`, default a sixth of the target's height).
+- Level 1 shades a fragment as many pixels wide as the local excess, so nothing ends up below the middle's density.
+  Levels 2 and 3 also let the density fall below the middle's: to half past 30 to 50 degrees off axis (2), to a
+  quarter past 25 to 50 degrees (3). Fragment areas are 1, 2 or 4 a side.
+- Only draws `stereo::PrepareDraw` marks as the eye's own picture (world, billboards, the clear and full-screen draws
+  into the scene) and only passes with depth get the map. HUD and text draws, menus and cinema fields don't. The
+  full-size post passes (a draw or two each, no depth) don't either: Turnip renders a pass with a density map tiled,
+  and those passes cost more tiled (a load and store of the whole target each) than untiled, so foveating them made
+  the GPU time a present 12.9 ms against 11.5 (f4b). The native-resolution blur chain isn't the picture at all.
+- Turnip picks bins by count, not by the map: a foveated 2048x1792 world pass gets 12 bins of 576x608 (4 across, 3
+  down) instead of 11 of 192x1792. So the map really has 12 cells at 4x. Level 1 comes out full density in all of
+  them (an exact A/B differs by 3 to 3,769 pixels, identity noise), so at 4x it only costs the bin change (2.5% more
+  for the world pass). Level 2 is full in the middle two columns of the top two rows, 2x1 or 2x2 in the outer column
+  and 1x2 to 2x2 along the bottom row.
+- `DISABLE_VULKAN_FDM_INJECTION_LAYER=1` is set at start-up while foveation is on (Vulkan allows one density map
+  per pass). Valve's layer never touched this app's passes anyway: with `FDM_DEBUG=debug` only its OpenXR side logs
+  (`added swapchain size 2160`), and no GS target is that size.
+- Turnip (Mesa 27.0.0-devel) doesn't advertise `VK_FORMAT_FEATURE_FRAGMENT_DENSITY_MAP_BIT_EXT` on any format, though
+  it takes R8G8_UNORM maps, so the bit isn't required on Qualcomm's GPUs.
+- Tests: `PS2X_VR_FOVEATION_EYES=left` (or `right`) foveates one eye only; with `PS2X_VR_STEREO=identity` the other
+  eye is the exact reference picture. `[vr-fov]` lines log each map (texel counts by fragment size, the share of
+  fragments left) and every 20 s the foveated draw count.
 
 ## Known limits of reconstruction
 
@@ -581,6 +618,36 @@ second); a field is 16.7 ms.
   scales aren't possible yet: `PS2X_GS_SCALE` is read as a whole number, and PCSX2 falls back to a nearest-pixel
   downsample for the post effects at a fractional scale, which would change their look.
 
+## Measured (2026-11-27, round 13: foveation)
+
+Round 11's method again. "Back to back" means the run started straight after another one, which is the warm case
+round 12's c3 failed in. Traced runs (b4, f4a, f4b) carry the trace's own cost.
+
+| Run | Build, foveation | Internal x Fps60 | Game FPS | Speed | Seconds under 95% | Skipped | GPU ms/present | GPU in the fight |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| b3 | round 12, `FDM_DEBUG=debug` | 3x, 30 | 30.0 (29) | 100.0% (100) | 0 of 218 | 0 | 6.6 (5.2 to 9.2) | 53 to 50 C |
+| b4 | round 12, traced | 4x, 30 | 29.8 (23) | 99.1% (76) | 12 of 205 | 0 | 11.8 (9.2 to 14.9) | 66 to 64 C |
+| f4a | round 13, off (traced) | 4x, 30 | 29.8 (23) | 99.3% (75) | 6 of 204 | 0 | 11.5 (9.3 to 15.2) | 63 to 62 C |
+| f4b | level 1, post passes too (traced) | 4x, 30 | 29.9 (26) | 99.4% (85) | 6 of 204 | 0 | 12.9 (10.9 to 14.7) | 63 to 64 C |
+| m4a | final, level 2 | 4x, 30 | 30.0 (29) | 100.0% (97) | 0 of 205 | 0 | 10.3 (8.7 to 12.0) | 61 to 63 C |
+| m4b | final, level 2, back to back | 4x, 30 | 30.0 (29) | 99.9% (97) | 0 of 205 | 0 | 11.1 (10.4 to 13.0) | 65 to 68 C |
+| m5a | final, level 2, back to back | 5x, 30 | 28.0 (16) | 93.3% (54) | 47 of 184 | 0 | 16.8 (14.4 to 27.7) | 72 to 74 C |
+| m4off | final, off, back to back | 4x, 30 | 29.8 (26) | 99.4% (84) | 9 of 205 | 0 | 11.5 (9.2 to 13.9) | 69 to 70 C |
+| m4c | final, level 2, back to back | 4x, 30 | 30.0 (29) | 100.0% (95) | 0 of 205 | 0 | 10.2 (8.6 to 11.2) | 62 to 61 C |
+
+- Exact A/B of the world pass (identity mode, left eye foveated, Turnip traces over 60 s): level 1 255 against 249
+  ms of GPU a second (the bins change, the shading doesn't), level 2 187 against 230 (19% less), level 3 118 against
+  197 (40% less). The world pass is about a third of the GPU a present at 4x, so level 2 is worth 4 to 11% of it.
+- Picture (`[vr-fov]` maps, identity A/B dumps): the middle 30 degrees round each eye's axis is the same picture,
+  pixel for pixel, at every level. Level 2 resampled to equal angles at 20 pixels a degree (about the panel's) differs
+  from the full picture in 0.1 to 0.3% of pixels by more than 8 levels, and I can't tell the two apart there. Level 3
+  shows stair-steps on Gene's coat hem and the wall's top edge in the lower and outer bins at that scale, so it's not
+  the default. The HUD is the same with and without (it's drawn without the map), and consecutive fields change as
+  much in the foveated eye as in the other (no crawling at the bin edges).
+- So 4x at 30 FPS now holds back to back (m4b, m4c) where it didn't without foveation (m4off, round 12's c3), with
+  5.6 to 6.5 ms of each field's 16.7 spare. 5x doesn't come close (lowest second 54%), so 6x and the 60 FPS steps
+  weren't run: 3x at 60 already dropped to 80% in round 12, and 60 FPS doubles the world pass.
+
 ## Known defects
 
 - The scenario's shots during play (0x463580, the stronger enemy walking in) hold the player's own view, so the
@@ -637,4 +704,5 @@ second); a field is 16.7 ms.
 | Window-only FXAA skipped with a headset session | vr-gpu, 2026-11-27 | Turnip trace: the 1.2 ms full-res pass after each Merge gone | |
 | Frame-end depth fill as a deferred depth clear | vr-gpu, 2026-11-27 | copy pass 1.8 to 0.75 ms an eye at 4x; identity L/R with the change in one eye: single edge pixels only | |
 | Same see-through oval in both eyes of a field | vr-gpu, 2026-11-27 | scenario hold's first field: no one-eye dither (h2, h3) against round 11's h1 | |
+| World pass foveated (level 2, fragment density map) | vr-fov, 2026-11-27 | identity A/B: world pass 19% less GPU, middle 30 degrees identical, 0.1 to 0.3% of pixels differ at 20 px/degree; 4x/30 holds back to back (m4b, m4c) | |
 | Held eye clear of what's right at it | vr-gpu, 2026-11-27 | dissolve within 1 m from the hold's second field (h4 at 3 m: wall and bench beside the eye gone in both eyes); band 0.9 to 7.8% of the lower half | |

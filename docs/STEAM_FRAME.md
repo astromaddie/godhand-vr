@@ -389,6 +389,23 @@ setting for that shortcut before trusting `frame.sh pad` there.
   floor is always further than that, so round 10's band stays away: 0.9 to 7.8% of the lower half). The dissolve
   starts on the hold's second field.
 
+### Round 13 (2026-11-27): foveated eyes, and 4x
+
+- Each eye's world pass now renders with a Vulkan fragment density map: full shading in the middle, coarser toward
+  the edges, where the planar eye picture already has up to 3.4 times the middle's pixels per degree. The map comes
+  from the eye's own fov tangents. `GHR.ini [VR] foveation` picks the level (0 off, 2 the default). Details in
+  `docs/VR_ARCHITECTURE.md`.
+- Turnip only foveates tiled passes and takes one density per bin, and it bins a 4x eye 4 across and 3 down. So the
+  middle two columns of the top two rows stay full and the outer bins shade at half. In an exact A/B (identity
+  mode, one eye foveated) that's 19% off the world pass. The post passes stay unfoveated: a map forces them tiled and
+  they got dearer.
+- The middle 30 degrees of each eye is pixel for pixel the same picture. Resampled to the panel's density the
+  foveated eye differs in 0.1 to 0.3% of pixels and I couldn't spot it. Level 3 saves 40% of the world pass but
+  stair-steps Gene's coat in the lower bins, so it's there but not the default.
+- 4x at 30 FPS holds back to back now (lowest second 97% and 95%, 0 seconds under 95%, 5.6 to 6.5 ms spare a field),
+  and still didn't without foveation in the same session (lowest 84%). 5x drops to 54%. The play folder's GHR.ini
+  now has `InternalResolution=4`; nothing else in it changed.
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws
