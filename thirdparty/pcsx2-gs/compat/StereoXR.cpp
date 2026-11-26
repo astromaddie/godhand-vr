@@ -22,7 +22,9 @@
 #include "StereoVK.h"
 
 #include <atomic>
+#include <cstdio>
 #include <mutex>
+#include <string>
 
 namespace pcsx2gs::stereo::vk
 {
@@ -40,6 +42,65 @@ namespace pcsx2gs::stereo::vk
 	namespace { std::atomic<uint64_t> g_queueWaitNs{0}; }
 	void NoteQueueWait(double seconds) { g_queueWaitNs.fetch_add(static_cast<uint64_t>(seconds * 1e9), std::memory_order_relaxed); }
 	double TakeQueueWait() { return g_queueWaitNs.exchange(0, std::memory_order_relaxed) * 1e-9; }
+	void NoteSkippedPresentGpu(float ms) { NoteGpuTime(ms); }
+
+	std::atomic<bool> g_timing{false};
+	namespace
+	{
+		constexpr int kTimers = static_cast<int>(T::Count);
+		std::atomic<uint64_t> g_timeN[kTimers], g_timeNs[kTimers], g_timeMaxNs[kTimers];
+	}
+	void NoteTime(T t, std::chrono::steady_clock::time_point since)
+	{
+		const int i = static_cast<int>(t);
+		const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - since).count());
+		g_timeN[i].fetch_add(1, std::memory_order_relaxed);
+		g_timeNs[i].fetch_add(ns, std::memory_order_relaxed);
+		uint64_t m = g_timeMaxNs[i].load(std::memory_order_relaxed);
+		while (ns > m && !g_timeMaxNs[i].compare_exchange_weak(m, ns, std::memory_order_relaxed))
+		{
+		}
+	}
+	void TakeTimes(TimeStat out[])
+	{
+		for (int i = 0; i < kTimers; i++)
+			out[i] = TimeStat{g_timeN[i].exchange(0, std::memory_order_relaxed), g_timeNs[i].exchange(0, std::memory_order_relaxed) * 1e-6,
+				g_timeMaxNs[i].exchange(0, std::memory_order_relaxed) * 1e-6};
+	}
+	const char* TimeName(T t)
+	{
+		static const char* const names[] = {"fence_ring", "fence_sync", "submit", "present", "acquire", "xr_acquire", "xr_wait",
+			"xr_release", "eye_copy", "field_end", "gsvsync", "field"};
+		static_assert(sizeof(names) / sizeof(names[0]) == kTimers);
+		return names[static_cast<int>(t)];
+	}
+}
+
+namespace pcsx2gs::stereo::xr
+{
+	void TimingTick(bool on)
+	{
+		vk::g_timing.store(on, std::memory_order_relaxed);
+		static auto last = std::chrono::steady_clock::now();
+		const auto now = std::chrono::steady_clock::now();
+		if (!on || now - last < std::chrono::seconds(10))
+			return;
+		const double secs = std::chrono::duration<double>(now - last).count();
+		last = now;
+		vk::TimeStat t[static_cast<int>(vk::T::Count)];
+		vk::TakeTimes(t);
+		std::string line;
+		char buf[96];
+		for (int i = 0; i < static_cast<int>(vk::T::Count); i++)
+		{
+			if (!t[i].n)
+				continue;
+			std::snprintf(buf, sizeof(buf), " %s=%llu/%.0f/%.1f", vk::TimeName(static_cast<vk::T>(i)), static_cast<unsigned long long>(t[i].n),
+				t[i].total_ms, t[i].max_ms);
+			line += buf;
+		}
+		std::fprintf(stderr, "[vr-gs] %.1fs (calls/total ms/max ms):%s\n", secs, line.c_str());
+	}
 }
 
 #if defined(__linux__)
@@ -56,6 +117,7 @@ namespace pcsx2gs::stereo::vk
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sys/prctl.h>
 
 #include <algorithm>
 #include <chrono>
@@ -64,6 +126,7 @@ namespace pcsx2gs::stereo::vk
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -158,6 +221,10 @@ namespace pcsx2gs::stereo::xr
 			double hold_s = 0, hold_max = 0; // the queue lock held by xrBeginFrame and xrEndFrame
 			double period_ms = 0;
 			int64_t last_display = 0;
+			// PS2X_VR_FORCE_HZ (forced render only): paced eye frames from our own clock between standby frames.
+			uint64_t paced = 0;
+			double standin_gpu_s = 0;
+			VkPhysicalDevice physical = VK_NULL_HANDLE;
 		} x;
 
 		bool Ok(XrResult r, const char* what)
@@ -324,6 +391,7 @@ namespace pcsx2gs::stereo::xr
 		bool CreateSession(GSDeviceVK* dev)
 		{
 			x.device = dev->GetDevice();
+			x.physical = dev->GetPhysicalDevice();
 			const uint32_t family = dev->GetGraphicsQueueFamilyIndex();
 			vkGetDeviceQueue(x.device, family, 0, &x.queue);
 			XrGraphicsBindingVulkan2KHR binding{XR_TYPE_GRAPHICS_BINDING_VULKAN2_KHR};
@@ -524,6 +592,221 @@ namespace pcsx2gs::stereo::xr
 			}
 		}
 
+		// PS2X_VR_FORCE_HZ=<hz> with PS2X_VR_FORCE_RENDER=1: in standby the runtime's xrWaitFrame returns every 100 ms, so
+		// a forced run never has the eye thread's worn rate. After each standby frame this paces PS2X_VR_FORCE_HZ_SPAN
+		// seconds (default 2) of eye frames from our own clock. Each does what a worn frame does on our side (the eyes for
+		// the next field, the newest pair's fence waited outside the lock), and in place of xrBeginFrame/xrEndFrame
+		// submits a stand-in for the compositor under the queue lock: both eyes' pictures copied once at the eye size
+		// (about the reads and writes of compositing two layers). PS2X_VR_FORCE_HOLD_MS holds the lock that much longer
+		// per frame, as the runtime's calls do. It doesn't have the compositor's real work, its timing or the runtime's
+		// own waits.
+		struct Paced
+		{
+			float hz = 0, span = 2, hold_ms = 0;
+			bool ready = false;
+			VkImage img[4] = {};
+			VkDeviceMemory mem = VK_NULL_HANDLE;
+			VkCommandPool pool = VK_NULL_HANDLE;
+			VkCommandBuffer cmd = VK_NULL_HANDLE;
+			VkFence fence = VK_NULL_HANDLE;
+			VkQueryPool query = VK_NULL_HANDLE;
+			double tick_ns = 1;
+			bool pending = false, first = true;
+		} g_paced;
+
+		void PacedDestroy()
+		{
+			Paced& p = g_paced;
+			if (!x.device)
+				return;
+			if (p.fence && p.pending)
+				vkWaitForFences(x.device, 1, &p.fence, VK_TRUE, 1'000'000'000ull);
+			for (VkImage& i : p.img)
+				if (i)
+					vkDestroyImage(x.device, i, nullptr), i = VK_NULL_HANDLE;
+			if (p.mem)
+				vkFreeMemory(x.device, p.mem, nullptr), p.mem = VK_NULL_HANDLE;
+			if (p.pool)
+				vkDestroyCommandPool(x.device, p.pool, nullptr), p.pool = VK_NULL_HANDLE;
+			if (p.fence)
+				vkDestroyFence(x.device, p.fence, nullptr), p.fence = VK_NULL_HANDLE;
+			if (p.query)
+				vkDestroyQueryPool(x.device, p.query, nullptr), p.query = VK_NULL_HANDLE;
+			p.ready = p.pending = false;
+			p.first = true;
+		}
+
+		bool PacedCreate(uint32_t family)
+		{
+			Paced& p = g_paced;
+			VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+			ic.imageType = VK_IMAGE_TYPE_2D;
+			ic.format = VK_FORMAT_R8G8B8A8_UNORM;
+			ic.extent = {x.w, x.h, 1};
+			ic.mipLevels = ic.arrayLayers = 1;
+			ic.samples = VK_SAMPLE_COUNT_1_BIT;
+			ic.tiling = VK_IMAGE_TILING_OPTIMAL;
+			ic.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+			for (VkImage& i : p.img)
+				if (vkCreateImage(x.device, &ic, nullptr, &i) != VK_SUCCESS)
+					return false;
+			VkMemoryRequirements req{};
+			vkGetImageMemoryRequirements(x.device, p.img[0], &req);
+			const VkDeviceSize stride = (req.size + req.alignment - 1) / req.alignment * req.alignment;
+			VkPhysicalDeviceMemoryProperties mp{};
+			vkGetPhysicalDeviceMemoryProperties(x.physical, &mp);
+			uint32_t type = UINT32_MAX;
+			for (uint32_t t = 0; t < mp.memoryTypeCount && type == UINT32_MAX; t++)
+				if ((req.memoryTypeBits & (1u << t)) && (mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+					type = t;
+			if (type == UINT32_MAX)
+				return false;
+			VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+			ai.allocationSize = stride * 4;
+			ai.memoryTypeIndex = type;
+			if (vkAllocateMemory(x.device, &ai, nullptr, &p.mem) != VK_SUCCESS)
+				return false;
+			for (int i = 0; i < 4; i++)
+				vkBindImageMemory(x.device, p.img[i], p.mem, stride * i);
+			VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+			pc.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+			pc.queueFamilyIndex = family;
+			if (vkCreateCommandPool(x.device, &pc, nullptr, &p.pool) != VK_SUCCESS)
+				return false;
+			VkCommandBufferAllocateInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+			cb.commandPool = p.pool;
+			cb.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+			cb.commandBufferCount = 1;
+			if (vkAllocateCommandBuffers(x.device, &cb, &p.cmd) != VK_SUCCESS)
+				return false;
+			VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+			if (vkCreateFence(x.device, &fi, nullptr, &p.fence) != VK_SUCCESS)
+				return false;
+			VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+			qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+			qi.queryCount = 2;
+			if (vkCreateQueryPool(x.device, &qi, nullptr, &p.query) != VK_SUCCESS)
+				return false;
+			VkPhysicalDeviceProperties props{};
+			vkGetPhysicalDeviceProperties(x.physical, &props);
+			p.tick_ns = props.limits.timestampPeriod;
+			p.ready = true;
+			return true;
+		}
+
+		// One stand-in for the compositor's work: both eyes' pictures copied once. Its GPU time is read back next time.
+		// Returns the time the queue lock was held.
+		double PacedSubmit()
+		{
+			Paced& p = g_paced;
+			if (p.pending)
+			{
+				vkWaitForFences(x.device, 1, &p.fence, VK_TRUE, 100'000'000ull); // outside the lock, as the eye fence
+				uint64_t ts[2] = {};
+				if (vkGetQueryPoolResults(x.device, p.query, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+				{
+					std::lock_guard<std::mutex> lock(x.perf_mutex);
+					x.standin_gpu_s += static_cast<double>(ts[1] - ts[0]) * p.tick_ns * 1e-9;
+				}
+				vkResetFences(x.device, 1, &p.fence);
+				p.pending = false;
+			}
+			VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+			bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+			vkBeginCommandBuffer(p.cmd, &bi);
+			vkCmdResetQueryPool(p.cmd, p.query, 0, 2);
+			VkImageMemoryBarrier b[4];
+			for (int i = 0; i < 4; i++)
+			{
+				b[i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+				b[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				b[i].dstAccessMask = (i < 2) ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+				b[i].oldLayout = (i < 2 && !p.first) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+				b[i].newLayout = (i < 2) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+				b[i].srcQueueFamilyIndex = b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				b[i].image = p.img[i];
+				b[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+			}
+			p.first = false;
+			vkCmdPipelineBarrier(p.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 4, b);
+			vkCmdWriteTimestamp(p.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, p.query, 0);
+			VkImageCopy c{};
+			c.srcSubresource = c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+			c.extent = {x.w, x.h, 1};
+			for (int e = 0; e < 2; e++)
+				vkCmdCopyImage(p.cmd, p.img[e], VK_IMAGE_LAYOUT_GENERAL, p.img[2 + e], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+			vkCmdWriteTimestamp(p.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, p.query, 1);
+			vkEndCommandBuffer(p.cmd);
+			VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+			si.commandBufferCount = 1;
+			si.pCommandBuffers = &p.cmd;
+			double held;
+			{
+				std::lock_guard<std::mutex> lock(vk::QueueMutex());
+				const double h0 = NowS();
+				vkQueueSubmit(x.queue, 1, &si, p.fence);
+				if (p.hold_ms > 0)
+					std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(p.hold_ms * 1000)));
+				held = NowS() - h0;
+			}
+			p.pending = true;
+			return held;
+		}
+
+		// Paced eye frames until the next standby frame (PS2X_VR_FORCE_HZ), counted in [vr-perf] as frames.
+		void PacedFrames(const XrView standby[2], double& last_cpu)
+		{
+			const double period = 1.0 / g_paced.hz, until = NowS() + g_paced.span;
+			double next = NowS() + period;
+			while (NowS() < until && !x.quit)
+			{
+				const double now = NowS();
+				if (now < next)
+					std::this_thread::sleep_for(std::chrono::duration<double>(next - now));
+				const double p0 = NowS();
+				next += period;
+				if (next < p0)
+					next = p0 + period;
+				XrView v[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+				for (int e = 0; e < 2; e++)
+					v[e].fov = standby[e].fov;
+				Synthetic(v, p0);
+				EyePose eyes[2];
+				for (int e = 0; e < 2; e++)
+				{
+					const XrPosef& q = v[e].pose;
+					eyes[e] = EyePose{{q.orientation.x, q.orientation.y, q.orientation.z, q.orientation.w}, {q.position.x, q.position.y, q.position.z},
+						std::tan(v[e].fov.angleLeft), std::tan(v[e].fov.angleRight), std::tan(v[e].fov.angleUp), std::tan(v[e].fov.angleDown)};
+				}
+				SetEyes(eyes);
+				Pair pair;
+				{
+					std::lock_guard<std::mutex> lock(x.pair_mutex);
+					pair = x.pair;
+					x.pair.fence_waited = true;
+				}
+				double gpu_wait = 0;
+				if (pair.valid && !pair.fence_waited && pair.fence)
+				{
+					const double g0 = NowS();
+					vkWaitForFences(x.device, 1, &pair.fence, VK_TRUE, 100'000'000ull);
+					gpu_wait = NowS() - g0;
+				}
+				const double held = PacedSubmit();
+				const double cpu = ThreadS();
+				std::lock_guard<std::mutex> lock(x.perf_mutex);
+				x.frames++;
+				x.paced++;
+				x.submitted += pair.valid;
+				x.fresh += pair.valid && !pair.fence_waited;
+				x.gpu_wait_s += gpu_wait;
+				x.hold_s += held;
+				x.hold_max = std::max(x.hold_max, held);
+				x.cpu_s += cpu - last_cpu;
+				last_cpu = cpu;
+			}
+		}
+
 		void Loop()
 		{
 			pthread_setname_np(pthread_self(), "VREyes");
@@ -634,23 +917,27 @@ namespace pcsx2gs::stereo::xr
 				Ok(Queued([&] { return a.xrEndFrame(x.session, &ei); }), "xrEndFrame");
 				const double hold = hold_begin + (NowS() - e0);
 				const double cpu = ThreadS();
-				std::lock_guard<std::mutex> lock(x.perf_mutex);
-				x.frames++;
-				x.submitted += submit;
-				x.fresh += submit && !pair.fence_waited;
-				if (x.last_display && fs.predictedDisplayPeriod > 0)
 				{
-					const long steps = std::lround(static_cast<double>(fs.predictedDisplayTime - x.last_display) / static_cast<double>(fs.predictedDisplayPeriod));
-					x.missed += static_cast<uint64_t>(std::max(0L, steps - 1));
+					std::lock_guard<std::mutex> lock(x.perf_mutex);
+					x.frames++;
+					x.submitted += submit;
+					x.fresh += submit && !pair.fence_waited;
+					if (x.last_display && fs.predictedDisplayPeriod > 0)
+					{
+						const long steps = std::lround(static_cast<double>(fs.predictedDisplayTime - x.last_display) / static_cast<double>(fs.predictedDisplayPeriod));
+						x.missed += static_cast<uint64_t>(std::max(0L, steps - 1));
+					}
+					x.last_display = fs.predictedDisplayTime;
+					x.period_ms = fs.predictedDisplayPeriod * 1e-6;
+					x.wait_s += t_waited - t0;
+					x.gpu_wait_s += gpu_wait;
+					x.hold_s += hold;
+					x.hold_max = std::max(x.hold_max, hold);
+					x.cpu_s += cpu - last_cpu;
+					last_cpu = cpu;
 				}
-				x.last_display = fs.predictedDisplayTime;
-				x.period_ms = fs.predictedDisplayPeriod * 1e-6;
-				x.wait_s += t_waited - t0;
-				x.gpu_wait_s += gpu_wait;
-				x.hold_s += hold;
-				x.hold_max = std::max(x.hold_max, hold);
-				x.cpu_s += cpu - last_cpu;
-				last_cpu = cpu;
+				if (g_paced.ready && x.force && !fs.shouldRender)
+					PacedFrames(views, last_cpu); // outside perf_mutex: it takes it per frame
 			}
 			std::fprintf(stderr, "[vr] eye thread ends\n");
 		}
@@ -683,6 +970,9 @@ namespace pcsx2gs::stereo::xr
 			DestroyInstance();
 			return;
 		}
+		// Diagnostic: lets a sampler outside the game's container (eu-stack) attach, with Yama's ptrace_scope 1.
+		if (std::atoi(Env("PS2X_VR_PTRACE", "0")) != 0)
+			prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
 		x.force = std::atoi(Env("PS2X_VR_FORCE_RENDER", "0")) != 0;
 		x.diag_yaw = static_cast<float>(std::atof(Env("PS2X_VR_DIAG_YAW", "0")));
 		x.diag_pitch = static_cast<float>(std::atof(Env("PS2X_VR_DIAG_PITCH", "0")));
@@ -692,6 +982,17 @@ namespace pcsx2gs::stereo::xr
 			std::fprintf(stderr, "[openxr] the headset didn't start; the game runs flat\n");
 			Stop();
 			return;
+		}
+		g_paced.hz = static_cast<float>(std::atof(Env("PS2X_VR_FORCE_HZ", "0")));
+		g_paced.span = std::clamp(static_cast<float>(std::atof(Env("PS2X_VR_FORCE_HZ_SPAN", "2"))), 0.1f, 10.0f);
+		g_paced.hold_ms = std::clamp(static_cast<float>(std::atof(Env("PS2X_VR_FORCE_HOLD_MS", "0"))), 0.0f, 20.0f);
+		if (x.force && g_paced.hz >= 10 && g_paced.hz <= 144)
+		{
+			if (PacedCreate(dev->GetGraphicsQueueFamilyIndex()))
+				std::fprintf(stderr, "[vr] paced eye frames (diagnostic): %.0f Hz for %.1f s after each standby frame, compositor stand-in %ux%u x2, lock hold +%.1f ms\n",
+					g_paced.hz, g_paced.span, x.w, x.h, g_paced.hold_ms);
+			else
+				PacedDestroy();
 		}
 		vk::SetQueueLock(true);
 		x.quit = false;
@@ -714,6 +1015,7 @@ namespace pcsx2gs::stereo::xr
 			std::lock_guard<std::mutex> lock(vk::QueueMutex());
 			vkDeviceWaitIdle(x.device);
 		}
+		PacedDestroy();
 		for (Eye& e : x.eyes)
 		{
 			e.images.clear(); // the views only: the runtime owns the images
@@ -745,7 +1047,19 @@ namespace pcsx2gs::stereo::xr
 	}
 
 	bool Active() { return x.session && x.running.load(); }
+}
 
+namespace pcsx2gs::stereo::vk
+{
+	bool SkipFlatPresent()
+	{
+		static const bool mirror = std::atoi(xr::Env("PS2X_VR_MIRROR", "0")) != 0;
+		return !mirror && xr::x.session && xr::x.running.load(std::memory_order_relaxed) && xr::x.should_render.load(std::memory_order_relaxed);
+	}
+}
+
+namespace pcsx2gs::stereo::xr
+{
 	void SubmitEyes(GSTexture* const eyes[2], const int src[4], const EyePose used[2])
 	{
 		if (!x.session || !x.running || !x.should_render || !eyes[0] || !eyes[1] || !g_gs_device)
@@ -756,7 +1070,10 @@ namespace pcsx2gs::stereo::xr
 		for (int e = 0; e < 2; e++)
 		{
 			XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-			if (!Ok(Queued([&] { return a.xrAcquireSwapchainImage(x.eyes[e].chain, &ai, &idx[e]); }), "xrAcquireSwapchainImage"))
+			std::optional<vk::Timed> acquired(std::in_place, vk::T::XrAcquire);
+			const bool got = Ok(Queued([&] { return a.xrAcquireSwapchainImage(x.eyes[e].chain, &ai, &idx[e]); }), "xrAcquireSwapchainImage");
+			acquired.reset();
+			if (!got)
 			{
 				if (e == 1)
 				{
@@ -767,8 +1084,10 @@ namespace pcsx2gs::stereo::xr
 			}
 			XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
 			wi.timeout = 50'000'000; // 50 ms
+			const vk::Timed waited(vk::T::XrWait);
 			a.xrWaitSwapchainImage(x.eyes[e].chain, &wi);
 		}
+		const vk::Timed copied(vk::T::EyeCopy);
 		for (int e = 0; e < 2; e++)
 		{
 			GSTextureVK* img = x.eyes[e].images[idx[e]].get();
@@ -809,6 +1128,7 @@ namespace pcsx2gs::stereo::xr
 		for (int e = 0; e < 2; e++)
 		{
 			XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+			const vk::Timed released(vk::T::XrRelease);
 			Queued([&] { return a.xrReleaseSwapchainImage(x.eyes[e].chain, &ri); });
 		}
 		{
@@ -833,9 +1153,10 @@ namespace pcsx2gs::stereo::xr
 		const double n = x.frames ? static_cast<double>(x.frames) : 1.0;
 		p = Perf{dt, dt > 0 ? x.frames / dt : 0.0, x.frames, x.missed, x.submitted, x.fresh, x.wait_s * 1e3 / n,
 			x.gpu_wait_s * 1e3 / n, x.cpu_s * 1e3 / n, x.copy_s * 1e3, x.w, x.h, x.period_ms, x.state.load(), x.should_render.load(),
-			x.hold_s * 1e3 / n, x.hold_max * 1e3, qwait * 1e3};
+			x.hold_s * 1e3 / n, x.hold_max * 1e3, qwait * 1e3, x.paced, x.paced ? x.standin_gpu_s * 1e3 / static_cast<double>(x.paced) : 0.0};
 		x.perf_since = now;
-		x.frames = x.missed = x.submitted = x.fresh = 0;
+		x.frames = x.missed = x.submitted = x.fresh = x.paced = 0;
+		x.standin_gpu_s = 0;
 		x.wait_s = x.gpu_wait_s = x.cpu_s = x.copy_s = x.hold_s = x.hold_max = 0;
 		return true;
 	}
@@ -849,6 +1170,13 @@ namespace pcsx2gs::stereo::xr
 	void AfterOpen() {}
 	void Stop() {}
 	bool Active() { return false; }
+}
+namespace pcsx2gs::stereo::vk
+{
+	bool SkipFlatPresent() { return false; }
+}
+namespace pcsx2gs::stereo::xr
+{
 	void SubmitEyes(GSTexture* const[2], const int[4], const EyePose[2]) {}
 	void AfterPresent() {}
 	bool TakePerf(Perf&) { return false; }

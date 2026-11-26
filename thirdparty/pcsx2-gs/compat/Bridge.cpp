@@ -9,6 +9,7 @@
 #include "GS/GS.h"
 #include "GS/Renderers/Common/GSRenderer.h"
 #include "Stereo.h" // VR stereo: the field replay for the second eye
+#include "StereoTiming.h"
 #include "VKDxgiPresent.h" // before DX11, as GS.cpp: g_vkDxgiPresent, the DXGI swap chain under Vulkan
 #ifdef _WIN32
 #include "GS/Renderers/DX11/GSDevice11.h"
@@ -670,6 +671,7 @@ namespace
         const HostFpuMode fpu;
         if (!g_open || !regs)
             return;
+        const pcsx2gs::stereo::vk::Timed fieldTimed(pcsx2gs::stereo::vk::T::Field); // VR timing
         for (u32 i = 0; i < 15u; ++i)
             std::memcpy(g_regs + i * 0x10u, &regs->regset1[i], 8);
         std::memcpy(g_regs + 0x1000, &regs->csr, 8);
@@ -746,16 +748,21 @@ namespace
                 s_gpuMs = st.gpu_ms;
                 if (pcsx2gs::stereo::xr::TakePerf(p))
                     std::fprintf(stderr, "[vr-perf] fps=%.1f missed=%llu layers=%llu fresh=%llu wait=%.2fms gpu_wait=%.2fms cpu=%.2fms "
-                                 "copy=%.2fms/10s gpu=%.2fms/present hold=%.2f/%.2fms q_wait=%.1fms eye=%ux%u period=%.2fms state=%d render=%d\n",
+                                 "copy=%.2fms/10s gpu=%.2fms/present hold=%.2f/%.2fms q_wait=%.1fms eye=%ux%u period=%.2fms state=%d render=%d paced=%llu standin_gpu=%.2fms\n",
                                  p.fps, (unsigned long long)p.missed, (unsigned long long)p.submitted, (unsigned long long)p.fresh,
                                  p.wait_ms, p.gpu_wait_ms, p.cpu_ms, p.copy_ms, gpu, p.hold_ms, p.hold_max_ms, p.queue_wait_ms, p.eye_w, p.eye_h, p.period_ms, p.state,
-                                 (int)p.should_render);
+                                 (int)p.should_render, (unsigned long long)p.paced, p.standin_gpu_ms);
                 else
                     std::fprintf(stderr, "[vr-perf] no headset; gpu=%.2fms/present\n", gpu);
             }
         }
-        GSvsync((regs->csr & 0x2000u) ? 0u : 1u, true);
+        {
+            const pcsx2gs::stereo::vk::Timed timed(pcsx2gs::stereo::vk::T::Vsync); // VR timing
+            GSvsync((regs->csr & 0x2000u) ? 0u : 1u, true);
+        }
         pcsx2gs::stereo::xr::AfterPresent();
+        if (pcsx2gs::stereo::On() || pcsx2gs::stereo::vk::g_timing.load(std::memory_order_relaxed))
+            pcsx2gs::stereo::xr::TimingTick(pcsx2gs::stereo::On());
         WritePresentStats();
     }
 

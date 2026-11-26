@@ -111,7 +111,11 @@ namespace pcsx2gs::stereo
 			uint32_t eye_w, eye_h; double period_ms; int state; bool should_render;
 			double hold_ms, hold_max_ms; // the queue lock held by xrBeginFrame and xrEndFrame, per frame and the longest
 			double queue_wait_ms;        // PCSX2's submits and presents waiting for the lock, over the whole stretch
+			uint64_t paced;              // PS2X_VR_FORCE_HZ: paced eye frames among the frames
+			double standin_gpu_ms;       // their compositor stand-in's GPU time, per paced frame
 		};
 		bool TakePerf(Perf& p);
+		// Bridge's Vsync: per-call timing on the GS thread on while stereo is on, and its [vr-gs] line every 10 s.
+		void TimingTick(bool on);
 	}
 }

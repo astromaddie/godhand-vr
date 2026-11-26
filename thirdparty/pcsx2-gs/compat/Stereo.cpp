@@ -1,5 +1,6 @@
 // pcsx2gs (Kamite): VR stereo (Stereo.h, docs/VR_ARCHITECTURE.md).
 #include "Stereo.h"
+#include "StereoTiming.h"
 
 #include "Config.h"
 #include "GS/GS.h"
@@ -836,6 +837,7 @@ namespace pcsx2gs::stereo
 		if (!g_fieldStarted)
 			return; // no GIF data this field: the eyes keep their pictures
 		const auto t0 = std::chrono::steady_clock::now();
+		const vk::Timed timed(vk::T::FieldEnd);
 		g_gs_renderer->Flush(GSState::VSYNC);
 		{
 			std::lock_guard<std::mutex> lock(g_inputMutex);

@@ -29,6 +29,7 @@
 #include <chrono>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <sstream>
 
 // Tweakables
@@ -1192,6 +1193,7 @@ void GSDeviceVK::WaitForFenceCounter(u64 fence_counter)
 	}
 
 	pxAssert(index != m_current_frame);
+	const pcsx2gs::stereo::vk::Timed timed(pcsx2gs::stereo::vk::T::FenceSync); // pcsx2gs (Kamite): VR timing
 	WaitForCommandBufferCompletion(index);
 }
 
@@ -1483,7 +1485,10 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		xr_queue = std::unique_lock<std::mutex>(pcsx2gs::stereo::vk::QueueMutex());
 		pcsx2gs::stereo::vk::NoteQueueWait(std::chrono::duration<double>(std::chrono::steady_clock::now() - xr_t0).count());
 	}
-	res = vkQueueSubmit(m_graphics_queue, 1, &submit_info, resources.fence);
+	{
+		const pcsx2gs::stereo::vk::Timed timed(pcsx2gs::stereo::vk::T::Submit); // pcsx2gs (Kamite): VR timing
+		res = vkQueueSubmit(m_graphics_queue, 1, &submit_info, resources.fence);
+	}
 	if (res != VK_SUCCESS)
 	{
 		LOG_VULKAN_ERROR(res, "vkQueueSubmit failed: ");
@@ -1513,7 +1518,10 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 
 		present_swap_chain->ResetImageAcquireResult();
 
-		res = vkQueuePresentKHR(m_present_queue, &present_info);
+		{
+			const pcsx2gs::stereo::vk::Timed timed(pcsx2gs::stereo::vk::T::Present); // pcsx2gs (Kamite): VR timing
+			res = vkQueuePresentKHR(m_present_queue, &present_info);
+		}
 		if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
 		{
 			// VK_ERROR_OUT_OF_DATE_KHR is not fatal, just means we need to recreate our swap chain.
@@ -1529,6 +1537,7 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		// Grab the next image as soon as possible, that way we spend less time blocked on the next
 		// submission. Don't care if it fails, we'll deal with that at the presentation call site.
 		// Credit to dxvk for the idea.
+		const pcsx2gs::stereo::vk::Timed timed(pcsx2gs::stereo::vk::T::Acquire); // pcsx2gs (Kamite): VR timing
 		present_swap_chain->AcquireNextImage();
 	}
 }
@@ -1557,7 +1566,10 @@ void GSDeviceVK::ActivateCommandBuffer(u32 index)
 
 	// Wait for the GPU to finish with all resources for this command buffer.
 	if (resources.fence_counter > m_completed_fence_counter)
+	{
+		const pcsx2gs::stereo::vk::Timed timed(pcsx2gs::stereo::vk::T::FenceRing); // pcsx2gs (Kamite): VR timing
 		WaitForCommandBufferCompletion(index);
+	}
 
 	// Reset fence to unsignaled before starting.
 	VkResult res = vkResetFences(m_device, 1, &resources.fence);
@@ -1634,6 +1646,7 @@ void GSDeviceVK::ExecuteCommandBuffer(WaitType wait_for_completion)
 			while (vkGetFenceStatus(m_device, m_frame_resources[current_frame].fence) == VK_NOT_READY)
 				ShortSpin();
 		}
+		const pcsx2gs::stereo::vk::Timed timed(pcsx2gs::stereo::vk::T::FenceSync); // pcsx2gs (Kamite): VR timing
 		WaitForCommandBufferCompletion(current_frame);
 	}
 
@@ -2536,6 +2549,15 @@ GSDevice::PresentResult GSDeviceVK::BeginPresent(bool frame_skip)
 	if (frame_skip)
 		return PresentResult::FrameSkipped;
 
+	// pcsx2gs (Kamite): VR, while the headset shows the eyes the flat window isn't presented (compat/StereoVK.h): the
+	// field's work goes to the GPU as if surfaceless.
+	if (pcsx2gs::stereo::vk::SkipFlatPresent())
+	{
+		ExecuteCommandBuffer(false);
+		pcsx2gs::stereo::vk::NoteSkippedPresentGpu(GetAndResetAccumulatedGPUTime());
+		return PresentResult::FrameSkipped;
+	}
+
 	// If we're running surfaceless, kick the command buffer so we don't run out of descriptors.
 	if (!m_swap_chain)
 	{
@@ -2551,7 +2573,9 @@ GSDevice::PresentResult GSDeviceVK::BeginPresent(bool frame_skip)
 		vkCmdEndQuery(m_current_command_buffer, m_pipeline_statistics_query_pool, m_current_frame);
 	}
 
+	std::optional<pcsx2gs::stereo::vk::Timed> acquire_timed(std::in_place, pcsx2gs::stereo::vk::T::Acquire); // pcsx2gs (Kamite): VR timing
 	VkResult res = m_resize_requested ? VK_ERROR_OUT_OF_DATE_KHR : m_swap_chain->AcquireNextImage();
+	acquire_timed.reset();
 	if (res != VK_SUCCESS)
 	{
 		m_swap_chain->ReleaseCurrentImage();

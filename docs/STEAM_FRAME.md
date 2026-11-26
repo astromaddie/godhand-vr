@@ -162,6 +162,22 @@ setting for that shortcut before trusting `frame.sh pad` there.
   menu is up (it takes about 12 s), then one Escape and Space to skip the intro. A second Escape lands in the pause
   menu, which is what sent the earlier runs into the Techniques screen.
 
+### Round 3 (2026-11-26): full speed with the headset
+
+- The fight runs at 30 FPS, 60 fields and 100% with the OpenXR loop on now (was 70% on average). Per-call timing on
+  the GS thread (`[vr-gs]`) showed the wait: the flat window's FIFO present. With SteamVR's compositor running,
+  acquiring the next window image waited out whole display intervals, up to 33 ms, and took 75% of the GS thread's
+  time. The OpenXR swapchain calls were a few ms per 10 s, so it wasn't the swapchain. While the headset shows the
+  eyes the flat window isn't presented any more (`PS2X_VR_MIRROR=1` brings it back).
+- `PS2X_VR_FORCE_HZ=90` paces the eye thread at 90 Hz in forced standby with a stand-in for the compositor's copies.
+  The fight held 99.9% with it, and 99.8% with the queue lock held 4 ms longer a frame. Numbers and what the stand-in
+  doesn't cover are in `docs/VR_ARCHITECTURE.md`.
+- The billboard depth fit is the same in both eyes now and leaves clipped vertices out. It didn't fix the teal blob
+  under Gene, which turned out to be a draw reading memory inside the depth target. That and the pause menu's teal
+  background are still open (VR_ARCHITECTURE.md, Known defects).
+- The scripted route that works from the VR title: Escape about 22 s after launch, then Space every 3 s six times,
+  then `w`/`d`/`s`/`a` with Space to fight. The longer waits I tried first sat on the title.
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws

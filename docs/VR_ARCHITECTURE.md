@@ -50,7 +50,7 @@ Per-draw rules, decided in `GSState::FlushPrim` before the GS looks at the verti
 | Draw | Rule |
 | --- | --- |
 | Perspective-textured triangles (TME, STQ, Q > 0, not all Q = 1) into a display buffer | Reconstructed in camera space from X, Y, Q and re-projected for the eye: new X, Y, Q, S and T scaled by Q'/Q, Z by Q'/Q (Z = A + B Q with A near 0). Triangles with a vertex behind the eye's near plane or off the GS's 4096 range are dropped |
-| STQ triangles with Q = 1 on every vertex, depth writes off, Z giving 0.2 to 400 m | Billboards (dust, smoke, light streaks). Their depth comes from Z through a least-squares fit of Z against Q over the same field's world draws, then they're re-projected like the world |
+| STQ triangles with Q = 1 on every vertex, depth writes off, Z giving 0.2 to 400 m | Billboards (dust, smoke, light streaks, the shadow blobs under the fighters). Their depth comes from Z through a least-squares fit of Z against Q over the field's world draws so far (only vertices in front of the camera: clipped triangles carry negative Q and Z near 2^24), then they're re-projected like the world. Both eyes' passes build the fit from the same original vertices in the same order, so a billboard gets the same depth in both eyes; until a field has 24 world vertices the last field's fit stands in |
 | STQ triangles with Q = 1 otherwise (the HUD writes depth; the boot logos and the title come before any world) | 2D, below |
 | Anything drawn into a target that isn't a display buffer (shadow maps, the fixed-camera passes, blur buffers) | Unchanged, identical in both eyes |
 | 2D draws sampling a buffer drawn this field or a display buffer (depth of field, bloom, copies) | Unchanged: they work on that eye's own picture |
@@ -110,6 +110,12 @@ exploring and fighting; the error is the eased step of one frame.
   picture (the frame's part of it, bilinear) into its image, and leave them in colour-attachment layout. The copies go
   to the queue with the field's present (`GSvsync`). Right after it the images are released, a fence of our own is
   queued behind them, and the pair is published with the poses it was drawn for.
+- The flat window: while the headset shows the eyes (a session running and rendering), the GS doesn't present the
+  flat window at all. Each field's work goes to the GPU as if PCSX2 ran surfaceless (`GSDeviceVK::BeginPresent`,
+  `StereoVK.h`'s `SkipFlatPresent`). Its FIFO present was what slowed the fight: with SteamVR's compositor running,
+  `vkAcquireNextImageKHR` on the flat window waited out whole display intervals (up to 33 ms) and the GS thread
+  spent 75% of its time there, so fields came at 36 to 48 a second. Nobody sees that window in the headset.
+  `PS2X_VR_MIRROR=1` keeps presenting it. The game keeps its own pace from GHR's frame wait.
 - The eye thread (`VREyes`): `xrWaitFrame` paces it at the display's rate. It locates the eyes for the predicted
   display time (they feed the next field's reconstruction and the camera's steering), waits on the newest pair's fence
   outside the lock, and ends the frame with a projection layer of the latest pair at the poses it was drawn with.
@@ -155,7 +161,21 @@ None of them is written to GHR.ini unless the user adds it.
 - With `PS2X_LOG_FPS=1`: the stereo counters every 300 fields, and `[vr-perf]` every 10 s: eye frames a second, missed
   display frames, layers and fresh pairs shown, `xrWaitFrame`'s wait, the eye fence wait, the eye thread's CPU, the GS
   thread's copy time, PCSX2's GPU time per present, the queue lock held by begin and end frame (average and longest),
-  PCSX2's wait for the lock, the eye size and the display period.
+  PCSX2's wait for the lock, the eye size and the display period. With `PS2X_VR_FORCE_HZ` it also gives the paced
+  frames among them and their stand-in's GPU time.
+- `[vr-gs]` every 10 s while stereo is on (`StereoTiming.h`): per call on the GS thread, the count, total ms and
+  longest ms of PCSX2's command-buffer fence waits (`fence_ring`, `fence_sync`), its submits and presents, the flat
+  window's image acquire, the swapchain acquire, wait and release, the eye copies, the second eye's pass
+  (`field_end`), `GSvsync` and the whole field. This is what found the flat window's acquire.
+- `PS2X_VR_FORCE_HZ=<hz>` (with `PS2X_VR_FORCE_RENDER=1`): a stand-in for the worn eye rate in standby. After each
+  standby frame the eye thread paces `PS2X_VR_FORCE_HZ_SPAN` seconds (default 2) of frames from its own clock: the
+  synthetic head's eyes for the next field, the newest pair's fence waited outside the lock, and in place of
+  `xrBeginFrame`/`xrEndFrame` one submit under the queue lock that copies two eye-sized images (about the reads and
+  writes of compositing two layers). `PS2X_VR_FORCE_HOLD_MS` keeps the lock that much longer per frame, as the
+  runtime's own calls might. It doesn't stand in for the compositor's real GPU work or timing, the runtime's waits,
+  or the display's deadline (no missed frames), so it's a floor for the worn load, not the same thing.
+- `PS2X_VR_MIRROR=1` presents the flat window while the headset runs (it's off then by default, see above).
+- `PS2X_VR_PTRACE=1` lets a sampler outside the game's container attach (Yama's ptrace scope 1).
 
 ## Measured (2026-11-26, Steam Frame, forced render in standby)
 
@@ -175,14 +195,45 @@ can't be measured in standby.
   GPU time per present 8.2 to 9.6 ms, the replay 2.6 to 3.2 ms of GS-thread CPU a field, the eye copies 0.1 to 0.2 ms
   a field, PCSX2 waiting for the queue lock 0.4 ms per 10 s, `xrBeginFrame` plus `xrEndFrame` holding it 7 to 10 ms a
   frame (25 to 32 ms at most). Turning the flat window's vsync off changed nothing. So nothing here is busy and the GS
-  thread waits somewhere I haven't found yet; standby's 100 ms frames may be part of it.
+  thread waits somewhere I hadn't found; round 3 found it, the flat window's present (below).
+
+## Measured (2026-11-26, round 3: the speed)
+
+Same setup, Stage 1's street fight with scripted keyboard fighting, `[fps]` seconds after the stage loads.
+
+- Where the time went, per 10 s on the GS thread with the loop on (before): the flat window's `vkAcquireNextImageKHR`
+  7.5 s (up to 33 ms a call), the whole of `GSvsync` 7.8 s, the field 8.8 s. The swapchain calls were nothing:
+  acquire 3 ms, wait 1 ms, release 2 ms per 10 s. Fence waits 3 ms, submits 5 ms, the second eye's pass 1.0 s.
+  At the title the same acquire was 7.3 s, but there it's just the 60 Hz pacing.
+- After (the flat window not presented): the field 0.7 to 1.4 s per 10 s, `GSvsync` 0.1 s, and `xrBeginFrame` plus
+  `xrEndFrame` hold the lock 0.3 ms a frame (5 to 8 ms before: they had been waiting behind the flat present).
+
+| Run | Seconds | Game FPS avg (min) | Fields/s avg (min) | Speed avg (min) |
+| --- | --- | --- | --- | --- |
+| Before, loop on, standby eyes | 168 | 21.2 (14) | 42.3 (29) | 70.7% (48) |
+| Flat window off, standby eyes | 188 | 30.0 (28) | 60.0 (56) | 100.0% (93) |
+| Same, eyes paced at 90 Hz | 222 | 30.0 (26) | 60.0 (52) | 99.9% (87) |
+| Same, 90 Hz, lock held 4 ms more a frame | 179 | 29.9 (25) | 59.9 (48) | 99.8% (81) |
+
+The 90 Hz runs (`PS2X_VR_FORCE_HZ=90`) ran 82 to 87 eye frames a second with 0.07 ms of eye-thread CPU a frame, the
+newest pair's fence waited 1.7 to 4.8 ms a frame (that's the field's own GPU work finishing), the stand-in's GPU
+0.22 ms a frame, PCSX2's GPU time 5.6 to 9.8 ms a present. With the extra 4 ms hold the lock was held about 35% of
+the time; PCSX2 then waited 5 to 36 ms per 10 s for it and the GS thread's swapchain acquire and release up to
+0.6 s per 10 s, and the game still averaged 99.8%. Per-thread CPU in the fight at 90 Hz (top -H, 20 s): GameThread
+43%, GSThread 35%, GameThread 33%, VUThread 22%, GIFThread 6%, VREyes 1%.
 
 ## Known defects
 
-- The fight doesn't hold 100% speed with the headset loop (above).
-- The shadow blob under Gene shows teal, and not equally in both eyes.
-- The pause menu's background is the fog teal: the pause picture is a copy of an earlier frame, which the eyes don't
-  get. The VR rule should be the frozen, dimmed stereo world behind the menu panel.
+- The teal blob under Gene: it's a draw with Q = 1 and depth writes off that samples 0x2600, inside the range of the
+  field's depth target (0x1F00), so it's taken as reading this field's picture and left where the game drew it, with
+  whatever each eye's pass sees there. Making the billboard fit the same in both eyes (and keeping clipped vertices
+  out of it) didn't change that. In open ground it now shows the same in both eyes; with the occlusion dither in front
+  of Gene one eye still shows teal and the other a gold glow. Next: check what the game uploads to 0x2600 and when,
+  against the depth target's Store/Restore.
+- The pause menu's background is the fog teal. A pause field clears the scene buffer to the fog colour (a full-screen
+  fill, alpha 0, no blending), then draws a full-frame picture from 0x3800 (taken as 2D, so it goes on the HUD plane)
+  and the menu over it, and 0x3800 holds teal. Where 0x3800 is written isn't found yet (no draw touches it in the
+  logged fields, so it's probably a transfer). The VR rule should be the frozen, dimmed stereo world behind the panel.
 - Cutscenes use their own cameras, unturned, with the game's fov: they should go to a cinema.
 - No controller actions through OpenXR yet (the game's input is SDL, through Steam Input), so no recentre button.
 - Sprites stay axis-aligned, so HUD sprites won't counter-roll with the head.
@@ -197,4 +248,4 @@ can't be measured in standby.
 | Billboards from Z, unit-Q 2D, opaque clear | vr-stereo, 2026-11-26 | Stage 1 opening and fight dumps, draw log | |
 | OpenXR session, swapchains, eye thread | vr-stereo, 2026-11-26 | forced render: a layer every eye frame on the runtime's Vulkan device | |
 | Head-steered 120 degree camera | vr-stereo, 2026-11-26 | coverage 0 to 1% in the fight with a 30 degree swing | |
-| Full game speed with the headset loop | not yet | 70 to 80% in the fight | |
+| Full game speed with the headset loop | vr-stereo, 2026-11-26 | 100% in the fight (188 s), 99.9% with 90 Hz paced eyes | |
