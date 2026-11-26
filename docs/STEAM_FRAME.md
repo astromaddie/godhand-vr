@@ -180,6 +180,31 @@ setting for that shortcut before trusting `frame.sh pad` there.
 - The scripted route that works from the VR title: Escape about 22 s after launch, then Space every 3 s six times,
   then `w`/`d`/`s`/`a` with Space to fight. The longer waits I tried first sat on the title.
 
+### Round 4 (2026-11-26): shadows, the pause menu, focus and recentre
+
+- What 0x2600 is: the blob shadow's texture (white, alpha 0x13 to 0x26, a 16-triangle disc per fighter), not a
+  capture. The new transfer log (`[vr-xfer]`) shows it uploaded once (64x32) and nothing else writing it. Most shadows were already drawn as
+  billboards. The one that wasn't was a shadow close to the camera with clipped vertices (Z near 0, X and Y around
+  -1800): one bad vertex sent it to the 2D rule, and there it stayed at the game's screen spot. Those vertices are
+  dropped now and the shadow is re-projected like the others.
+- The teal patch round 3 put on that shadow is something else: it sits just right of the life gauge, at the gauge's
+  height wherever you look, so it's part of the HUD. It's still there (`docs/VR_ARCHITECTURE.md`, Known defects).
+- 0x3800 isn't a capture either. It's where the game uploads its UI textures, and the pause menu is one full-frame
+  picture from there. On the PS2 it covers the screen; in an eye it's a panel on the HUD plane with the scene buffer
+  round it, which comes out fog teal. I tried putting each eye's last world picture in first, dimmed; the dumps didn't
+  change, so it's off unless `PS2X_VR_PAUSE_WORLD=1` and the pause is still teal round the menu.
+- Recentre: hold View for 1 s. Pause: the game holds while the headset session isn't focused (standby, the SteamVR
+  menu) and runs on when it is. Both go through the SDL pad and the runtime's own pause, so play input is untouched.
+- Cutscenes on a cinema: the detection is the game's own EVENT flag; the plan is in `docs/VR_ARCHITECTURE.md`. Not
+  built yet.
+- The fight with eyes paced at 90 Hz (`PS2X_VR_FORCE_HZ=90`), 123 s from the stage loading, pause included: game
+  30.0 FPS on average (28 at the lowest second), 60.0 fields (59), speed 100.0% (99). Eye thread 85.6 frames a second,
+  0.07 ms of CPU a frame, PCSX2's GPU 8.2 ms a present, the replay 2.9 ms a field, 0 skipped fields. Per thread (top
+  -H, 20 s): GameThread 43%, GameThread 32%, GSThread 32%, VUThread 21%, GIFThread 6%, VREyes 1% and 1%.
+- Steam Input for the VR shortcut is a per-shortcut setting in Steam's own config, which Steam rewrites while it runs,
+  so I didn't touch it from the Frame side. In Steam on the Frame: `GodHandFrameVR`, Properties, Controller, Steam
+  Input on (Default).
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws

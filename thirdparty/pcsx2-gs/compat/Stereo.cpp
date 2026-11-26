@@ -184,6 +184,12 @@ namespace pcsx2gs::stereo
 					return true;
 			return false;
 		}
+		// Off unless PS2X_VR_PAUSE_WORLD=1: not working yet (the pause menu still showed teal round it, 2026-11-26).
+		bool PauseWorldOn()
+		{
+			static const bool on = EnvFloat("PS2X_VR_PAUSE_WORLD", 0.0f) != 0.0f;
+			return on;
+		}
 		void FrozenWorld(const DrawCtx& d)
 		{
 			GSTexture* src = g_lastWorld[g_eye];
@@ -952,7 +958,7 @@ namespace pcsx2gs::stereo
 					return;
 				}
 			}
-			if (full && g_passBlur && !g_passBackdrop && g_passWorld == 0)
+			if (full && g_passBlur && !g_passBackdrop && g_passWorld == 0 && PauseWorldOn())
 				FrozenWorld(d);
 			g_stats.draws_hud++;
 			LogDraw(d, "hud");
@@ -1082,7 +1088,7 @@ namespace pcsx2gs::stereo
 			auto it = g_store[e].find(Key(disp << 5, GSTextureCache::RenderTarget));
 			g_eyeTex[e] = it != g_store[e].end() ? it->second : nullptr;
 		}
-		if (g_mode.load(std::memory_order_relaxed) == Full && leftWorldField >= 20 && g_eyeTex[0] && g_eyeTex[1])
+		if (g_mode.load(std::memory_order_relaxed) == Full && PauseWorldOn() && leftWorldField >= 20 && g_eyeTex[0] && g_eyeTex[1])
 			KeepWorld();
 		DumpEyes();
 		g_drawLog = false;
