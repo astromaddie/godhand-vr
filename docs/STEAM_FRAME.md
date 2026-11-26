@@ -258,6 +258,37 @@ setting for that shortcut before trusting `frame.sh pad` there.
   skipped fields. Per thread (top -H, 20 s): GameThread 43%, GSThread 35%, GameThread 32%, VUThread 21%, GIFThread 6%,
   VREyes 1%.
 
+### Round 7 (2026-11-26): the rest of Stage 1's screens
+
+- Full-screen menus (the pause menu and its pages, the shops, the save screen, the title) used to sit on the gameplay
+  HUD's plane, so with the head turned the pause menu opened off to the side. `menu_buttons.cpp` now tells the GS when
+  one is up, and the GS turns the menu's plane to the head's yaw as it opens (and again after a recentre), then holds
+  it there till it closes. The gameplay HUD still follows the game's heading. Dumps with the head at 45 degrees show
+  the old one off to the side and the new one straight ahead.
+- The see-through stripes: I put the flat game's own picture beside the eye at 1:1 and it has the same banded dither.
+  It's the game's look, so nothing changed.
+- The dark hard-edged patches on the ground in the fight are the buildings' shadows. The same scripted fight in
+  identity mode (the flat camera through the same pipeline) has the same hard shadows.
+- Attacks in scripts: the mouse buttons through `xkey` reach the game (square and triangle), which got a level-up
+  (Lv 1 to Lv 2) in a scripted fight.
+- `KAMITE_ROOM_JUMP=104:0` runs the F2 room jump to Elvis's room once Gene has been in play a while. From the first
+  street that ends level 1-1 and opens the map screen, so a script with `KAMITE_CHEATS=god=1+onehit=1` reaches the
+  map, the shop, Elvis and Stage 1's clear in a few minutes.
+- Checked in both eyes: the map screen, the shop room, the shop's menu, the buy pages (they open on the shop's own
+  camera, so they go on the cinema), Elvis's intro and fight, the Stage 1 ending cutscene, the map for Stage 2, the save
+  screen and the memory card prompt. All clean and matching in both eyes.
+- One fix: the map screen after the room jump left its NEXT line at the flat screen spot, outside the menu, low in the
+  view. The game draws its font pages into small buffers at 0x3900..0x3B00, so the text sprites counted as "reads a
+  picture" and stayed flat. A sprite smaller than the screen that only reads pages 128 pixels wide or less now goes on
+  the HUD plane. After the fix the line sits under the map in both eyes.
+- The shop has a teal-lit patch of floor under its teal lamp, in both eyes. It's lit floor, not a hole.
+- Not reached: the results screens between Elvis and the map (my script skipped through them).
+- The fight at 90 Hz paced eyes (run s4, 150 s): game 30.0 FPS (28 at the lowest second), 60.0 fields (59), speed
+  100.0% (99). Eye thread 85.5 to 86.5 frames a second, 0 missed, 0.05 to 0.08 ms of CPU a frame. PCSX2's GPU 6.2 to
+  9.6 ms a present, 0 skipped fields. Per thread (top -H, 20 s): GameThread 38%, GameThread 28%, GSThread 21%,
+  VUThread 15%, GIFThread 4%, VREyes 1%. The stage load before it dips to about 72% for a few seconds while shaders
+  compile on a fresh install; round 3's runs had that too.
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws
