@@ -1,6 +1,6 @@
 # God Hand VR: architecture
 
-2026-11-26 (round 6). Current state of the VR work on the Steam Frame. Chronology goes in `docs/STEAM_FRAME.md`.
+2026-11-26 (round 9). Current state of the VR work on the Steam Frame. Chronology goes in `docs/STEAM_FRAME.md`.
 
 ## The probe facts
 
@@ -191,10 +191,30 @@ comes back. A pause someone else set meanwhile is left alone. Forced-render runs
   The game clears EVENT a field before its last cutscene picture: without a hold the cut out showed one field of the
   cutscene camera immersive (a narrow card of the world). The cinema holds 8 fields after the flag goes; the first
   immersive field after the opening cutscene is then the loading screen.
-- Camera cuts: camera.cpp marks each `vr_camera` as the player camera's or another's. It only sends another camera
-  while the player camera has been idle for 100 ms (death, the Continue screen, grabs, the roulette, the title). Two
-  fields running of another camera put the field on the cinema too, with the same 8-field hold after. Before round 6
-  the death and Continue cameras came out as a tilted card of the world in each eye.
+- Camera cuts: camera.cpp marks each `vr_camera` as the player camera's (1), another's (0), or another camera held on
+  the player's view (2, below). It only sends another camera while the player camera has been idle for 100 ms. Two
+  fields running of another camera (now only the title and anything outside a stage) put the field on the cinema too,
+  with the same 8-field hold after. Before round 6 the death and Continue cameras came out as a tilted card of the
+  world in each eye; rounds 6 to 8 put them, and the grabs, on the cinema.
+- The game's own camera moves during play (round 9, `game_cameras = player`, the default): grabs, suplexes,
+  finishers, the roulette and Gene's death stay in the world. The user found it jarring that these jumped from play
+  into a 3D cinema. When another camera than the player's is updated (`cCamera_update`) while a stage plays (no EVENT,
+  MOVIE or TITLE flag, not the title room, and the player camera has run in this room within the last minute), that
+  update runs on the player camera's inputs: the base matrix (+0x180) and up (+0x240) as the player camera last left
+  them, its heading, height over its look point and floor distance (2.5 to 6 m; 3.8 to 4.3 m in the runs), aimed at
+  Gene's middle at the height where the hold began, the VR fov (`game_fov`), no shake, and the head's turn as for the
+  player camera. The first try kept the player camera's own look point and eye moved with Gene; in two of four held
+  moves the fighters ended up small or out of frame, so now it's aimed at him. `cCamera_calcViewMatrix` reads exactly those
+  (and `cCamera_update` +0x250 and the shake channels); everything below +0x180 is what they write. So the matrix, the
+  frustum and the culling the game builds that frame are the player's view, and the move plays out in front of you
+  with nothing culled that the player camera would show. The other camera's own inputs go back right after its
+  update, so its logic (the roulette's bones, the grab's keyframes) carries on as the game's. The height stays where
+  the hold began, so a jump or a throw doesn't bob the view. The see-through oval stays on for a held camera (walls
+  between the view and Gene dissolve as in play); without it a grab behind a wall hid Gene. `vr_camera` carries 2 for such a camera:
+  the GS draws it as the player's and logs `[vr] scene: game camera held on the player's view, immersive, from field
+  N` and `[vr] scene: the player camera again from field N (held K fields)`; camera.cpp logs which camera
+  (`[vr] game camera 0x463970: held on the player's view`). Full-screen 2D (death text, Continue) is the 2D rule as
+  before: the menu plane. `game_cameras = cinema` brings back rounds 6 to 8.
 - The picture (round 6): in a cinema field each world vertex is reconstructed in the game camera's space as always and
   projected back with the game's own projection from an eye 32 mm left or right, so each eye's GS frame is the flat
   picture seen from that eye. It's also shifted 32 mm along the screen (in GS pixels at the screen's scale), so far
@@ -202,7 +222,11 @@ comes back. A pause someone else set meanwhile is left alone. Forced-render runs
   strip the shift uncovers at the frame's edge. 2D draws stay as the game drew them.
 - The screen: the eye thread submits that frame as a projection layer of its own over a black one. Each view's pose is
   the screen's orientation (facing back along +z in the recentred space) at that eye's position, and its fov the
-  screen's corners from there: `cinema_distance` (3 m) ahead, `cinema_width` (3.6 m) wide, 4:3, centred at head height.
+  screen's corners from there: `cinema_distance` (3 m) ahead, `cinema_width` (3.6 m) wide, centred at head height.
+  Its height follows the shape the picture is shown in (round 9, `cinema_aspect = auto`): Bridge.cpp publishes it
+  whenever the presentation's aspect changes, the same one the flat window uses. With `[Video] AspectRatio=16:9` that's
+  3.6 by 2.02 m; while the port pillarboxes a 4:3 menu frame (`hud_layout.cpp`, the title at times) it's 3.6 by 2.7.
+  Before round 9 it was always 4:3, so a 16:9 cutscene came out squeezed (the user's first wear).
   The compositor maps the frame exactly onto that rectangle whatever the head does, which is the playbook's cinema
   pattern. Round 5 instead put every vertex on the screen in the eye's view and clipped with the GS scissor, a
   bounding box: the picture came out a lopsided card with the game's guard-band clip showing, and spilled past the
@@ -213,7 +237,8 @@ comes back. A pause someone else set meanwhile is left alone. Forced-render runs
   alpha k/32, filled once. Every switch between the cinema and gameplay goes to black at once (the field's picture is
   already the new scene's), holds 0.08 s and comes up over 0.25 s; the cinema's 8-field hold before gameplay fades out
   over 0.12 s first. Darkening is immediate and brightening rate-limited, so a switch back mid-fade can't pop.
-- Log: `[vr] cinema layer: eyes at ..., fov L ... R ... (deg)` on the switch and every 5 s.
+- Log: `[vr] cinema layer: eyes at ..., fov L ... R ... (deg)` and `[vr] cinema screen: W x H m at D m (A:1)` on the
+  switch and every 5 s.
 - `cutscenes = immersive` keeps the old behaviour: cutscenes drawn like gameplay, from their own cameras.
 - Log: `[vr] scene: cutscene, on the cinema screen from field N` and `[vr] scene: gameplay, immersive from field N`.
 
@@ -235,8 +260,11 @@ over the file), and both the camera hooks and the GS read those.
 | `cutscenes` | cinema | `cinema`: cutscenes and movies on the cinema screen. `immersive`: drawn like gameplay |
 | `cinema_distance` | 3.0 | Metres to the cinema screen |
 | `cinema_width` | 3.6 | Metres wide |
+| `cinema_aspect` | auto | The screen's shape: `auto` follows the game's picture (16:9 with AspectRatio 16:9), or `4:3`, `16:9`, a number |
+| `game_cameras` | player | `player`: the game's own camera moves during play (grabs, finishers, the roulette, death) keep the player's view. `cinema`: on the cinema screen, as in rounds 6 to 8 |
 
-None of them is written to GHR.ini unless the user adds it.
+None of them is written to GHR.ini unless the user adds it. Before round 9 `cutscenes`, `cinema_distance` and
+`cinema_width` were only read from the environment; now all of these come from the ini too.
 
 ## Known limits of reconstruction
 
@@ -304,6 +332,16 @@ None of them is written to GHR.ini unless the user adds it.
 - `PS2X_VR_PTRACE=1` lets a sampler outside the game's container attach (Yama's ptrace scope 1).
 - `PS2X_VR_MENU_ANCHOR=0` keeps full-screen menus on the gameplay HUD's plane; `PS2X_VR_MENU_ANCHOR_SKIP=<n>` leaves
   the first n openings there, for before and after dumps in one run. `[vr] menu: placed at yaw ...` logs each placing.
+- Test runs and a wearer (round 9): a run with any of `PS2X_VR_FORCE_RENDER`, `PS2X_VR_FORCE_HZ`, `PS2X_VR_PAD_SCRIPT`,
+  `PS2X_VR_DUMP`, `PS2X_VR_DIAG_*`, `KAMITE_CHEATS`, `KAMITE_ROOM_JUMP` or `GHR_RUN_SECONDS` logs `[vr] test run (...):
+  it quits if the headset is worn`. If the session then goes visible (4) or focused (5), someone has the headset on:
+  unworn runs stay at state 3 the whole run (every round 7 run, forced or not), and round 8's went 4 then 5 when the
+  user put it on and played the scripted, cheated run (enemies couldn't die). The eye thread drops the pad script at
+  once and logs `[vr] SAFETY: ...` three times; `Hold()` returns 2, main.cpp's guard thread sees it within 0.2 s and
+  stops the run the way the time limit does (exit code 0). I picked quitting over carrying on without the cheats:
+  by then the cheats, a room jump and the script's progress are already in the game, so only a fresh start is the
+  wearer's own game. `PS2X_VR_GUARD_SELFTEST=<s>` trips it that long after start, to check the path unattended.
+  Run scripts also poll the log for `[vr] session state 4` or `5` and stop the run themselves.
 - `KAMITE_ROOM_JUMP=<room hex>:<point>[:<frames>]` (any build, scripted runs): the F2 menu's room jump, once, after
   Gene has been in play that many frames in a row (300 by default). `104:0` is Elvis's room; jumping there from the
   first street ends level 1-1 and brings up the map screen (save, continue, shop, casino). With
@@ -364,7 +402,24 @@ attacks, god mode and dizzy on so nobody dies). Game 30.0 FPS (28 at the lowest 
 fence 2.8 to 3.8 ms. PCSX2's GPU 6.2 to 9.6 ms a present. Skipped fields 0. Per thread (top -H, 20 s): GameThread
 38%, GameThread 28%, GSThread 21%, VUThread 15%, GIFThread 4%, VREyes 1%.
 
+## Measured (2026-11-26, round 9)
+
+Run b7, the final build: `PS2X_VR_FORCE_HZ=90` with `PS2X_VR_FORCE_HZ_SPAN=0.09`, Stage 1's street fight driven by
+the pad script (god mode and dizzy on, nodeath off), 220 s after the stage load. Game 30.0 FPS (28 at the lowest
+second), 60.0 fields (56), speed 100.0% (95). Skipped fields 0. Six game cameras were held on the player's view in it
+(18 to 180 fields each) and the stage never switched to the cinema. The short span was needed because the pad script
+only steps on the eye thread's standby frames, and with the default 2 s span it missed the title's presses; so the
+eye thread ran 48.8 to 50.0 frames a second here, not round 7's 85 to 86. It's a lighter stand-in than round 7's
+measurement, not the same one. Eye-thread CPU 0.09 to 0.11 ms a frame, the newest pair's fence 1.8 to 3.7 ms, PCSX2's
+GPU 6.0 to 9.2 ms a present.
+
 ## Known defects
+
+- Of the game cameras held on the player's view, 0x463970 (the roulette's parts camera, also used by the punishes
+  here) shows Gene and the enemy in front of you in every dump. 0x463580 (about 56 fields, two runs) shows open
+  ground with no fighters in view; I haven't found out what that move does with Gene yet.
+- The title is sometimes a 4:3 menu frame to the port (`hud_layout.cpp` pillarboxes it), so its cinema screen flips
+  between 3.6 by 2.7 and 3.6 by 2.02 m with the flat window's shape. Cutscenes and movies are 16:9.
 
 - The first field of a cinema switch can still be the old rule's picture (a camera cut's first field drawn
   immersive). It's under the fade's black hold.
@@ -396,7 +451,10 @@ fence 2.8 to 3.8 ms. PCSX2's GPU 6.2 to 9.6 ms a present. Skipped fields 0. Per 
 | Blob shadows near the camera as billboards | vr-stereo, 2026-11-26 | draw log: the clipped shadow drawn as a billboard; open-ground dumps | |
 | No teal: opaque black clear | vr-stereo, 2026-11-26 | fight, title, pause and cutscene dumps (round 5) | |
 | Cutscene cinema as its own projection layer, fade through black | vr-stereo, 2026-11-26 | eye dumps fill the frame; the logged layer fov composited offline lands on the ideal 3.6 m rectangle at yaw 0 and 30 | |
-| Camera cuts (death, Continue, grabs, roulette) on the cinema | vr-stereo, 2026-11-26 | `[vr] scene` switches and dumps (round 6) | |
+| Camera cuts (death, Continue, grabs, roulette) on the cinema | vr-stereo, 2026-11-26 | `[vr] scene` switches and dumps (round 6); replaced in round 9 for play | |
+| Cinema screen in the picture's shape (16:9) | vr-scenes, 2026-11-26 | `cinema screen: 3.60 x 2.02 m`; a face from the title's attract scene on 4:3 and on 16:9 | |
+| Game camera moves during play held on the player's view | vr-scenes, 2026-11-26 | Stage 1 fight: roulette and grab cameras held, no cinema switch during play | |
+| A test run quits when the headset is worn | vr-scenes, 2026-11-26 | self-test: script dropped, clean exit 0 in 0.2 s (session state 4/5 itself needs a wearer) | |
 | See-through oval per eye | vr-stereo, 2026-11-26 | dumps behind a wall (both eyes open round Gene) and in open ground (no holes) | |
 | Full-screen menus placed where the head looks as they open | vr-stereo, 2026-11-26 | pause dumps with the head at 45 degrees, before and after (round 7) | |
 | Stage 1 screens: level-up, map, shop, buy pages, Elvis, Stage 1 clear, save | vr-stereo, 2026-11-26 | both-eye dumps (round 7) | |
