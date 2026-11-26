@@ -996,26 +996,63 @@ namespace pcsx2gs
     // stopped sending: a cutscene, a loading screen).
     bool GetSeeThrough(SeeThroughParams &out)
     {
-        if (!g_seeThroughOn.load(std::memory_order_relaxed))
-            return false;
         // VR: the oval and its inverse matrix are the flat camera's. Used as they are in a re-projected eye they hid a
         // checkerboard oval of the ground in front of Gene (round 5), so Full mode gives each eye its own (its screen,
         // eye and inverse: stereo::EyeSeeThrough), and ipd mode has none. The identity gate keeps the flat one.
         const int vrMode = pcsx2gs::stereo::g_mode.load(std::memory_order_relaxed);
         if (vrMode == pcsx2gs::stereo::Ipd)
             return false;
-        if (g_frame.load(std::memory_order_relaxed) - g_seeThroughFrame.load(std::memory_order_relaxed) > 8u)
-            return false;
-        float centre[3];
-        bool centreSet;
+        struct Latch
         {
+            bool taken = false, replayed = false, on = false, centreSet = false;
+            uint32_t frame = 0;
+            SeeThroughParams p{};
+            float centre[3] = {};
+        };
+        const auto take = [](Latch &l) {
+            l.taken = true;
+            l.replayed = false;
+            l.frame = g_frame.load(std::memory_order_relaxed);
+            l.on = g_seeThroughOn.load(std::memory_order_relaxed) && l.frame - g_seeThroughFrame.load(std::memory_order_relaxed) <= 8u;
+            if (!l.on)
+                return;
             std::lock_guard<std::mutex> lock(g_seeThroughMutex);
-            out = g_seeThrough;
-            centreSet = g_seeCentreSet;
-            std::memcpy(centre, g_seeCentre, sizeof(centre));
+            l.p = g_seeThrough;
+            l.centreSet = g_seeCentreSet;
+            std::memcpy(l.centre, g_seeCentre, sizeof(l.centre));
+        };
+        // With stereo on, both eyes of a field use the oval as the left pass first saw it. The game sends it from its
+        // own thread, so a change (a hold turning it off) used to land between the live left pass and the replayed
+        // right one, and one eye got the see-through dither the other didn't (round 11's scenario hold).
+        static Latch latch;
+        Latch now;
+        const Latch *use = &now;
+        if (vrMode != pcsx2gs::stereo::Off)
+        {
+            if (pcsx2gs::stereo::DrawingEye() == 0)
+            {
+                if (!latch.taken || latch.replayed || g_frame.load(std::memory_order_relaxed) - latch.frame > 2u)
+                    take(latch);
+            }
+            else
+            {
+                if (!latch.taken)
+                    take(latch);
+                latch.replayed = true;
+            }
+            use = &latch;
         }
+        else
+            take(now);
+        if (!use->on)
+            return false;
+        out = use->p;
         if (vrMode == pcsx2gs::stereo::Full)
-            return centreSet && pcsx2gs::stereo::EyeSeeThrough(out.cx, out.cy, out.rx, out.ry, out.start, out.eye, out.inverse, centre);
+        {
+            float centre[3];
+            std::memcpy(centre, use->centre, sizeof(centre));
+            return use->centreSet && pcsx2gs::stereo::EyeSeeThrough(out.cx, out.cy, out.rx, out.ry, out.start, out.eye, out.inverse, centre);
+        }
         return true;
     }
 }
