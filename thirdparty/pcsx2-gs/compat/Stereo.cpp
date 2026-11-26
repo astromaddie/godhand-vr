@@ -87,6 +87,7 @@ namespace pcsx2gs::stereo
 		uint32_t g_cameraSerial = 0;     // counts SetCamera calls
 		float g_steerYaw = 0, g_steerPitch = 0; // the turn camera.cpp gave the camera toward the head
 		bool g_cameraPlayer = true;      // the last camera was the player's (SetCamera)
+		bool g_cameraHeld = false;       // and a game camera held on the player's view (SetCamera)
 		EyePose g_eyes[2] = {};
 		bool g_eyesSet = false;
 		// GHR.ini [VR] reaches here as PS2X_VR_<KEY> (the game's ini loader sets them); "vr_settings" changes them live.
@@ -628,12 +629,35 @@ namespace pcsx2gs::stereo
 	void SetMenu(bool on) { g_menuWanted.store(on, std::memory_order_relaxed); }
 	void NoteRecentred() { g_recentres.fetch_add(1, std::memory_order_relaxed); }
 
+	namespace
+	{
+		std::atomic<float> g_pictureAspect{4.0f / 3.0f};
+	}
+	void SetPictureAspect(float width_over_height)
+	{
+		if (width_over_height > 0.5f && width_over_height < 5.0f)
+			g_pictureAspect.store(width_over_height, std::memory_order_relaxed);
+	}
+
 	CinemaScreen Cinema()
 	{
-		// GHR.ini [VR] cinema_distance and cinema_width; 4:3, as the game is shown on a TV.
-		static const CinemaScreen c{std::clamp(EnvFloat("PS2X_VR_CINEMA_DISTANCE", 3.0f), 1.0f, 20.0f),
-			std::clamp(EnvFloat("PS2X_VR_CINEMA_WIDTH", 3.6f), 0.5f, 30.0f), 0.75f};
-		return c;
+		// GHR.ini [VR] cinema_distance and cinema_width (the width stays, the height follows the shape). cinema_aspect:
+		// auto (the default) is the shape the game's picture is shown in ([Video] AspectRatio: 16:9 is 3.6 by 2.03 m);
+		// "4:3", "16:9" or a number fix it. Before round 9 it was always 4:3, so a 16:9 picture came out squeezed.
+		static const float distance = std::clamp(EnvFloat("PS2X_VR_CINEMA_DISTANCE", 3.0f), 1.0f, 20.0f);
+		static const float width = std::clamp(EnvFloat("PS2X_VR_CINEMA_WIDTH", 3.6f), 0.5f, 30.0f);
+		static const float fixed = []() {
+			const char* v = std::getenv("PS2X_VR_CINEMA_ASPECT");
+			if (!v || !*v || std::strcmp(v, "auto") == 0)
+				return 0.0f;
+			float w = 0, h = 0;
+			if (std::sscanf(v, "%f:%f", &w, &h) == 2 && w > 0 && h > 0)
+				return w / h;
+			const float a = static_cast<float>(std::atof(v));
+			return a > 0.5f && a < 5.0f ? a : 0.0f;
+		}();
+		const float shape = fixed > 0.0f ? fixed : g_pictureAspect.load(std::memory_order_relaxed);
+		return CinemaScreen{distance, width, 1.0f / shape};
 	}
 
 	namespace
@@ -807,10 +831,11 @@ namespace pcsx2gs::stereo
 		return std::isfinite(cx + cy + rx + ry + start);
 	}
 
-	void SetCamera(const float m[16], float steer_yaw, float steer_pitch, bool player)
+	void SetCamera(const float m[16], float steer_yaw, float steer_pitch, bool player, bool held)
 	{
 		std::lock_guard<std::mutex> lock(g_inputMutex);
 		g_cameraPlayer = player;
+		g_cameraHeld = held;
 		std::memcpy(g_cameraM, m, sizeof(g_cameraM));
 		g_cameraSet = true;
 		g_cameraSerial++;
@@ -864,10 +889,24 @@ namespace pcsx2gs::stereo
 			// Another camera than the player's (the death camera, the Continue screen) is a camera cut: the cinema too,
 			// once it has drawn two fields running (a lone field of another camera between player fields is noise).
 			static uint32_t other = 0;
-			bool otherCamera;
+			bool otherCamera, heldCamera;
 			{
 				std::lock_guard<std::mutex> lock(g_inputMutex);
 				otherCamera = g_cameraSet && !g_cameraPlayer;
+				heldCamera = g_cameraSet && g_cameraHeld;
+			}
+			// Round 9: the game's own camera moves during play (grabs, finishers, the roulette) come as the player's view
+			// (camera.cpp holds them there), so they stay immersive. Logged, and dumped at the start and 40 fields in.
+			{
+				static uint32_t heldFields = 0;
+				const uint32_t field = g_serial.load(std::memory_order_relaxed) + 1;
+				if (heldCamera && heldFields == 0)
+					std::fprintf(stderr, "[vr] scene: game camera held on the player's view, immersive, from field %u\n", field);
+				else if (!heldCamera && heldFields > 0)
+					std::fprintf(stderr, "[vr] scene: the player camera again from field %u (held %u fields)\n", field, heldFields);
+				heldFields = heldCamera ? heldFields + 1 : 0;
+				if (heldFields == 1 || heldFields == 40)
+					g_dumpForce = std::max<uint32_t>(g_dumpForce, 2);
 			}
 			other = otherCamera ? other + 1u : 0u;
 			const bool cut = g_mode.load(std::memory_order_relaxed) == Full && CinemaOn() && other >= 2;

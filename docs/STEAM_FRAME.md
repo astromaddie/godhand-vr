@@ -310,6 +310,26 @@ setting for that shortcut before trusting `frame.sh pad` there.
   SteamVR's own path table for it). A path moved to the wrong hand and a duplicated localized name both fail it.
 - The changed runtime and GS files also build for x86-64 Linux (checked with zig, object only).
 
+### Round 9 (2026-11-26): the first wear's three things
+
+- Cutscenes were 4:3 on the cinema screen and squeezed, since the game shows them 16:9 (`AspectRatio=16:9`). The
+  screen now keeps `cinema_width` and takes its height from the picture's shape as the flat window has it: 3.6 by
+  2.02 m. A face from the title's attract scene drawn onto the old and new screen shows the old one tall and narrow.
+  `cinema_aspect` overrides it.
+- Grabs, suplexes, finishers and the roulette no longer jump to the cinema. While a stage plays, another camera's
+  update is built from the player's view aimed at Gene with the head's turn, so they play in front of you, culled for
+  that view, with the see-through oval. Story cutscenes and movies still go to the cinema. In run b7 six of these
+  were held (`[vr] scene: game camera held on the player's view, immersive, from field N`) and the stage had no
+  cinema switch after the title. `game_cameras = cinema` gives the old behaviour.
+- The enemies that never died were the test run's `nodeath` cheat, in a run the user ended up wearing. Now a test run
+  quits when the session goes visible or focused (someone has the headset on): the pad script stops at once, the log
+  says so three times, and the game stops cleanly in about 0.2 s. The self-test (`PS2X_VR_GUARD_SELFTEST`) ended runs
+  b1, b2 and b3 that way with exit code 0. My run scripts also poll for state 4 or 5 and stop. Unworn runs stay at
+  state 3, so no unworn run trips it.
+- The fight at 90 Hz paced eyes with a 0.09 s span: 30.0 FPS, 60.0 fields, 100.0% (lowest second 28, 56, 95), 0
+  skipped fields. Details and why the span changed are in `docs/VR_ARCHITECTURE.md`.
+- The changed runtime, GS and game files also build for x86-64 Linux (zig, objects only).
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws
