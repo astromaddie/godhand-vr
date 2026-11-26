@@ -44,7 +44,7 @@ namespace pcsx2gs::stereo
 		float world_scale = 1.0f;      // apparent size of the world: 2 = twice as big (eyes and head move half as far)
 		float head_translation = 1.0f; // head-centre movement, 0-2
 		float hud_distance = 1.5f;     // metres to the HUD and menu plane
-		float hud_fov = 40.0f;         // degrees: how tall the game's 448 lines look on that plane
+		float hud_fov = 60.0f;         // degrees: how tall the game's 448 lines look on that plane (60: the gauges out toward the corners)
 		bool level_pitch = true;       // comfort: the view keeps the game camera's heading; pitch and roll from the head
 		bool head_steer = true;        // the game camera turns to where the head looks (gameplay camera only)
 	};

@@ -134,7 +134,7 @@ over the file), and both the camera hooks and the GS read those.
 | `world_scale` | 1.0 | Apparent size of the world, 0.1 to 10 (2 = twice as big) |
 | `head_translation` | 1.0 | Head-centre movement, 0 to 2 |
 | `hud_distance` | 1.5 | Metres to the HUD and menu plane |
-| `hud_fov` | 40 | Degrees tall the game's 448 lines are on that plane |
+| `hud_fov` | 60 | Degrees tall the game's 448 lines are on that plane. 60 puts the life gauge out to the lower left and the radar to the upper right, about 30 degrees up and 38 across from the middle, inside the Frame's eye fov (about 49 up, 60 down, 41 to 46 across) |
 | `level_pitch` | 1 | Comfort: the camera's pitch and roll from the head only. 0 keeps the game's own pitch and adds the head's yaw |
 | `camera_shake` | 0 | The game camera's shake in VR |
 | `game_fov` | 120 | Degrees tall of the player camera in VR (0: the game's own) |
@@ -244,7 +244,7 @@ the time; PCSX2 then waited 5 to 36 ms per 10 s for it and the GS thread's swapc
 | --- | --- | --- | --- |
 | GS field replay per eye | vr-stereo, 2026-11-26 | identity: L == R, 0 px in 14 pairs; 0 skipped fields in about 62,000 | |
 | Per-vertex eye re-projection | vr-stereo, 2026-11-26 | disparity falls with distance; title and fight dumps | |
-| HUD and menus on a plane at 1.5 m, 40 degrees tall | vr-stereo, 2026-11-26 | title, pause and fight dumps | |
+| HUD and menus on a plane at 1.5 m, 60 degrees tall | vr-stereo, 2026-11-26 | fight and pause dumps at 40 and 60 | |
 | Billboards from Z, unit-Q 2D, opaque clear | vr-stereo, 2026-11-26 | Stage 1 opening and fight dumps, draw log | |
 | OpenXR session, swapchains, eye thread | vr-stereo, 2026-11-26 | forced render: a layer every eye frame on the runtime's Vulkan device | |
 | Head-steered 120 degree camera | vr-stereo, 2026-11-26 | coverage 0 to 1% in the fight with a 30 degree swing | |

@@ -172,6 +172,8 @@ setting for that shortcut before trusting `frame.sh pad` there.
 - `PS2X_VR_FORCE_HZ=90` paces the eye thread at 90 Hz in forced standby with a stand-in for the compositor's copies.
   The fight held 99.9% with it, and 99.8% with the queue lock held 4 ms longer a frame. Numbers and what the stand-in
   doesn't cover are in `docs/VR_ARCHITECTURE.md`.
+- The HUD plane is 60 degrees tall by default now (`hud_fov`, was 40), so the life gauge and the radar sit out toward
+  the corners instead of crowding Gene.
 - The billboard depth fit is the same in both eyes now and leaves clipped vertices out. It didn't fix the teal blob
   under Gene, which turned out to be a draw reading memory inside the depth target. That and the pause menu's teal
   background are still open (VR_ARCHITECTURE.md, Known defects).
