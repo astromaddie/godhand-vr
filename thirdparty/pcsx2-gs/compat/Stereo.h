@@ -124,6 +124,8 @@ namespace pcsx2gs::stereo
 	// The eye pictures after a field (GS thread): the eye copies of the target the display shows, or null.
 	GSTexture* EyeTexture(int eye);
 	uint32_t EyeSerial(); // counts the fields whose eyes were replayed
+	int DrawingEye();     // GS thread: 0 while the live (left) pass draws, 1 during the right eye's replay
+	bool LogFieldNow();   // GS thread: this field's left pass is draw-logged (PS2X_VR_DRAWLOG)
 
 	// Counters for the log line (any thread).
 	struct Stats

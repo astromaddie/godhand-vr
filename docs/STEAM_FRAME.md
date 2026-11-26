@@ -366,6 +366,29 @@ setting for that shortcut before trusting `frame.sh pad` there.
   values back right after its update, and whatever reads them later in the frame got the game's shot. Now they go
   back at the camera's next update (`PS2X_VR_HOLD_KEEP=0` for the old way).
 
+### Round 12 (2026-11-27): less GPU per eye
+
+- I traced where PCSX2's GPU time goes at 4x and matched the Turnip passes to the game's draws (`PS2X_VR_DRAWLOG`
+  fields now log the Vulkan render passes too). Two things were pure waste in VR. The vsync ran a full-res FXAA pass
+  for the flat window, which nobody sees with the headset on (the eyes are the GS targets, they never had FXAA). And
+  the game's frame-end copy into the display buffer also wrote one depth value over the whole depth buffer, which the
+  next frame clears before anything reads it. That depth write is now PCSX2's own deferred clear, and the copy draws
+  without depth. Both are stereo only.
+- At 4x that's 32.5 ms of GPU a game frame down to 26.3 (Turnip traces), and PCSX2's time a present went from 15.8 to
+  11.3 ms (from 12.0 in round 11's run). At 3x it's 7.3 to 6.1 ms. I checked the depth change in identity mode with it
+  in one eye only: the eyes differ by single edge pixels, the same noise identity always had.
+- 4x at 30 FPS holds in a cool run now (c2: 30.0 FPS, 100%, lowest second 97%) but not once the GPU is warm (c3:
+  lowest second 83%). 3x at 60 FPS reaches 59.6 FPS but drops to 80% at its worst second. Neither has the margin the
+  worn load needs, so the play folder stays at 3x and 30 FPS, which now runs with more than half of each field's GPU
+  time to spare. The rest of the cost is the world pass and the game's post effects at the internal resolution; I
+  didn't find more that's waste without changing the look. The numbers are in `docs/VR_ARCHITECTURE.md`.
+- The scenario hold's one-eye dither is fixed. The game sends the see-through oval from its own thread, and a hold
+  switching it off could land between the two eyes' passes. Both eyes now use the oval as the left pass first saw it.
+- Posts and railings right at a held eye go away now. The eye steps in while short lines fanning out from it hit
+  collision, and a hold dissolves scenery within 1 m of the eye (never the fighters or the ground, and the
+  floor is always further than that, so round 10's band stays away: 0.9 to 7.8% of the lower half). The dissolve
+  starts on the hold's second field.
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws

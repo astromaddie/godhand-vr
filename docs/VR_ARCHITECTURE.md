@@ -1,6 +1,6 @@
 # God Hand VR: architecture
 
-2026-11-27 (round 11). Current state of the VR work on the Steam Frame. Chronology goes in `docs/STEAM_FRAME.md`.
+2026-11-27 (round 12). Current state of the VR work on the Steam Frame. Chronology goes in `docs/STEAM_FRAME.md`.
 
 ## The probe facts
 
@@ -49,6 +49,18 @@ source made in one eye's pass is never sampled in the other's. A target seen for
 Four full-target copies a field became two pointer swaps; at 4x that took PCSX2's GPU time from 13.0 to 12.2 ms a
 present. The identity check (both eyes the game's view) differs by up to a few hundred pixels per eye with swaps or
 with copies alike, so that's older than the swaps.
+
+Two GPU cuts from round 12, both stereo only:
+
+- With a headset session the vsync's picture only goes to the flat window, which isn't shown (the eyes are the GS
+  targets themselves). `GSRenderer::Merge` skips its full-resolution FXAA and ShadeBoost then: about 1.2 ms of GPU a
+  vsync at 4x. `PS2X_VR_MIRROR=1` windows go without FXAA.
+- God Hand ends each frame by copying its scene (0xE00) into the display buffer (0x0) with two full-frame sprites
+  that also write Z=256 with ALWAYS over the whole depth buffer (0x1F00), which the next frame's clear wipes before
+  anything reads it. `GSRendererHW::Draw` turns that depth write into PCSX2's deferred depth clear to the same value
+  and draws the sprite without depth; the second sprite writes the same value onto that pending clear, so it drops
+  depth too. If nothing reads the depth before the next clear, the clear never runs. The copy pass went from 1.8 ms
+  to about 0.75 ms an eye at 4x (`PS2X_VR_DEPTH_FILL=0` for the old draw, `=right` for the right eye only).
 
 What runs twice is GS work only: vertex queue, texture cache, draws. Game logic, VU1, sound, RNG and the EE's GS
 reads all run once. Feedback effects (a draw reading last frame's picture) read their own eye's last picture,
@@ -233,13 +245,23 @@ comes back. A pause someone else set meanwhile is left alone. Forced-render runs
   short of the first hit, never nearer than 1.2 m across the floor: in at once when a wall comes nearer, back out
   eased (0.1 an update). The middle follows the fighters eased (0.15 an update). Round 9 aimed a made-up eye at Gene
   without any collision test: in run a1's first hold its line to Gene crossed a wall for all 93 fields.
+  Since round 12 the eye also steps in along that line, 0.25 m at a time, while short lines fanning out from it (1 m,
+  10 to 40 degrees either side, at its height and 0.6 m under) hit collision; if no spot before the 1.2 m floor clears,
+  it stays where it was (`PS2X_VR_HOLD_NEAR=0` turns this off). The first update's log line says what it did
+  (`near the eye clear`, `blocked, in 2.10 -> 1.60`, `blocked, kept`).
 - The scenario's shots (0x463580) hold the player camera's own eye and look exactly as it left them. The player's
   view can't frame an enemy walking in 20 m away, and the game placed that eye clear of the walls; round 9's eye aimed
   at Gene sat behind a wall and showed open ground. The wearer sees Gene and can turn to the street. Showing the shot
   itself needs the game's own eye (a jump of 20 m, so a fade) and is the user's call.
-- No see-through oval during a hold: the eye is clear of the walls or the game's own, and with the oval on, a fence,
-  a boardwalk or a low wall just below and in front of the eye dissolved into a band across the lower half of the eye
-  (round 9's b7, round 10's a1, a4 and a5: 24 to 96% of the lower half).
+- No see-through oval round Gene during a hold: with it on, a fence, a boardwalk or a low wall just below and in front
+  of the eye dissolved into a band across the lower half of the eye (round 9's b7, round 10's a1, a4 and a5: 24 to 96%
+  of the lower half). Since round 12 a hold sends an oval over the whole view instead, hiding only scenery within 1 m
+  of the held eye (all of it inside 0.9 m): posts and railings the collision probes miss (round 11's h1 and round
+  12's h2 each had one filling part of a hold's first field). The eye sits 0.3 m or more over Gene's middle, so the
+  floor is always further away, the shader keeps the ground anyway, and the fighters aren't scenery. The band
+  measure on round 12's holds: 0.9 to 7.8% of the lower half, as without it. It takes effect from the hold's second
+  field (the first still has the previous oval). `PS2X_VR_HOLD_DISSOLVE=0` turns it off; a number sets the reach in
+  metres (run h4 used 3 to show it: the wall and bench beside the eye were gone from the second field).
 - `vr_camera` carries 2 for a held camera, from the hold's first update (until round 10 the GS only got it once the
   player camera had been idle 100 ms, so a hold's first 3 fields were rebuilt with the player camera's matrix). The GS
   draws it as the player's and logs `[vr] scene: game camera held on the player's view, immersive, from field N` and
@@ -310,7 +332,10 @@ None of them is written to GHR.ini unless the user adds it. Before round 9 `cuts
   into the GS frame) and its depth row is the game matrix's own, because the re-projected Z is Z Q'/Q = Zh / z_eye. The
   oval's flat centre is put at Gene's depth (camera.cpp now sends Gene's middle after the wall value) and projected
   into the eye; its radii scale by the eye's pixels per metre there over the flat's; the hiding distance moves by the
-  eye's distance to Gene minus the game eye's. Off in ipd mode and in cinema fields.
+  eye's distance to Gene minus the game eye's. Off in ipd mode and in cinema fields. Since round 12 both eyes of a
+  field use the oval as the left pass first saw it (`GetSeeThrough` keeps it for the right eye's replay): the game
+  sends it from its own thread, and a change landing between the two passes gave round 11's scenario hold the
+  dither in the left eye only.
 - Draws without perspective Q (untextured 3D, if the game has any into the display buffer) can't be reconstructed
   and stay at screen depth. The dumps show which.
 - Sprites can't rotate in the GS, so HUD sprites don't counter-roll with the head.
@@ -320,7 +345,10 @@ None of them is written to GHR.ini unless the user adds it. Before round 9 `cuts
 - `PS2X_VR_STEREO`: `0` off (default), `identity` (both eyes the game's own view: the replay purity gate, left and
   right must match pixel for pixel), `ipd` (the game's view and fov with the eyes 64 mm apart), `1` full.
 - `PS2X_VR_DUMP=<dir>` with `PS2X_VR_DUMP_EVERY=<fields>`: both eye pictures as BMP.
-- `PS2X_VR_DRAWLOG=<n>`: every draw of every n-th replayed field and the rule it got (`[vr-draw]` in the log).
+- `PS2X_VR_DRAWLOG=<n>`: every draw of every n-th replayed field and the rule it got (`[vr-draw]` in the log). Since
+  round 12 those fields also log PCSX2's Vulkan side (`[vr-rp]`): each render pass begun (size, targets, whether it
+  starts with a clear), each HW draw (targets, depth test and write, blending, barriers) and each stretch copy, so a
+  Turnip trace (`MESA_GPU_TRACES=print_json`) can be matched to the game's draws.
 - `PS2X_VR_FORCE_RENDER=1`: eyes in standby from a synthetic head, the game running. `PS2X_VR_DIAG_YAW`,
   `PS2X_VR_DIAG_PITCH` (degrees) and `PS2X_VR_DIAG_SWING=<degrees>:<seconds>` move that head.
 - With `PS2X_LOG_FPS=1`: the stereo counters every 300 fields, and `[vr-perf]` every 10 s: eye frames a second, missed
@@ -510,12 +538,55 @@ s after the stage load, forced render in standby. The settings came from the env
 - `Fps60=1` in VR plays at 60 game frames a second (30 in cutscenes, as flat), replays every field, and the held
   cameras update every 16.7 ms. Scene detection, holds, the cinema, menus and the test-run guard behaved as at 30.
 
+## Measured (2026-11-27, round 12: GPU per eye)
+
+Same method as round 11 (Stage 1's fight, 90 Hz paced eyes, pad script, god mode and dizzy, forced render in
+standby, settings from the environment). Averages, lowest second in brackets. GPU is PCSX2's per present (60 a
+second); a field is 16.7 ms.
+
+| Run | Build | Internal x Fps60 | Game FPS | Speed | Seconds under 95% | Skipped | GPU ms/present |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| b0 | round 11 | 3x, 30 | 30.0 (30) | 100.0% (100) | 0 of 218 | 0 | 7.3 (5.9 to 9.6) |
+| c0 | round 11 | 4x, 30 | 28.2 (23) | 93.6% (76) | 74 of 203 | 0 | 15.8 (12.2 to 21.0) |
+| f3 (round 11) | round 11 | 3x, 60 | 58.6 (40) | 97.6% (67) | | 0 | 13.9 |
+| c1 | both cuts | 4x, 30 | 30.0 (28) | 99.9% (92) | 1 of 204 | 0 | 11.3 (8.9 to 13.5) |
+| c2 | final | 4x, 30 | 30.0 (29) | 100.0% (97) | 0 of 205 | 0 | 11.6 (9.0 to 12.8) |
+| c3 | final, GPU at 70 C from the start | 4x, 30 | 29.3 (25) | 97.5% (83) | 42 of 204 | 0 | 12.8 (9.8 to 18.7) |
+| a8 | final, anisotropic 8x (137 s) | 4x, 30 | 30.0 (28) | 99.9% (93) | 1 of 137 | 0 | 11.9 (10.5 to 13.4) |
+| ps4 | final, PostEffects=ps2 (a look change), GPU at 69 C | 4x, 30 | 29.9 (26) | 99.7% (84) | 4 of 205 | 0 | 12.0 (9.0 to 15.7) |
+| f1 | both cuts | 3x, 60 | 59.6 (48) | 99.3% (80) | 11 of 219 | 0 | 12.1 (9.7 to 15.5) |
+| h2 | both cuts | 3x, 30 | 30.0 (30) | 100.0% (100) | 0 of 248 | 0 | 6.1 (4.8 to 7.2) |
+| h3 | final | 3x, 30 | 30.0 (28) | 100.0% (94) | 1 of 248 | 0 | 5.9 (5.1 to 7.1) |
+
+- c0 ran hot (GPU 76 C at its end against 62 C for c1), so the 4x gap is wider in it than in round 11's c4 (12.0
+  ms). h3's one 94% second is a single 90 ms frame late in the run, away from any hold.
+- Turnip traces at 4x (tr0 before, tr2 after): 861 ms of GPU a second at 26.5 game frames (32.5 ms a game frame)
+  against 788 at 30.0 (26.3 ms), about 19% less. A game frame at 4x is now: the world pass 6 to 6.6 ms an eye, the
+  full-resolution post passes about 3.5 ms an eye (the depth-tested depth-of-field pass 1.5 of it), the native
+  post chain about 2.1 ms an eye (its first pass, the "upscaled" post-effect downsample, 1 ms), the copy into the
+  display buffer 0.75 ms an eye, the HUD 0.1, the swapchain copies 0.5 to 0.8 and the vsync's Merge 0.2 to 0.4 ms
+  a vsync.
+- Picture checks: FXAA only ever reached the window (the eyes are the targets; no code path between). The depth
+  fill was checked in identity mode with the change in the right eye only (`PS2X_VR_DEPTH_FILL=right`): L against
+  R over 20 fight dumps differs by 0 to 1,311 pixels of 2 million, single pixels along wires and roof edges, the
+  identity noise round 11 saw with or without swaps; no surface or region differs.
+- What didn't make it: the world pass's low-resolution Z is off because its first draw blends and writes depth
+  (Turnip: "Depth write + blending"), which is the game's own draw. The downsample can't take fewer fetches
+  without changing values (16 texels at a stride of 2). Merge on the repeated vsync at 30 FPS and the
+  eye-independent 128x128 passes are worth about 1% together.
+- So 3x at 30 FPS holds with room: 6 ms a present of the field's 16.7. 4x at 30 FPS holds in a cool run (c2) and not
+  in a warm one (c3, after two runs back to back), so it has no margin for the worn load. Anisotropic filtering at
+  8x instead of 16x bought nothing measurable, and PostEffects=ps2 (the post effects at the PS2's resolution, which
+  changes the look) about 6% at 4x warm: not enough to make 4x hold either. 3x at 60 FPS still drops to 80% at its worst second. Fractional
+  scales aren't possible yet: `PS2X_GS_SCALE` is read as a whole number, and PCSX2 falls back to a nearest-pixel
+  downsample for the post effects at a fractional scale, which would change their look.
+
 ## Known defects
 
 - The scenario's shots during play (0x463580, the stronger enemy walking in) hold the player's own view, so the
   enemy's entrance happens off to the side or behind you. Showing the shot itself is open (the user's call).
 - A held view follows the fighters' middle, so after a throw the view drifts a metre or two toward where the body
-  landed, and an enemy walking past the eye can fill part of it (no oval in a hold).
+  landed, and an enemy walking past the eye can fill part of it (the hold's dissolve takes scenery only). Something right at the held eye still shows on the hold's first field; the dissolve starts on the second.
 - The title is sometimes a 4:3 menu frame to the port (`hud_layout.cpp` pillarboxes it), so its cinema screen flips
   between 3.6 by 2.7 and 3.6 by 2.02 m with the flat window's shape. Cutscenes and movies are 16:9.
 
@@ -563,3 +634,7 @@ s after the stage load, forced render in standby. The settings came from the env
 | Text on narrow pages on the HUD plane | vr-stereo, 2026-11-26 | map screen after a room change, before and after (round 7) | |
 | View hold recentre and buzz, pause on focus loss | vr-stereo, 2026-11-26 | builds; not exercised unattended (needs a wearer) | |
 | The Frame's controllers as the first gamepad (OpenXR) | vr-pad, 2026-11-26 | the Frame profile took all 20 suggestions and was active on both hands; presses (scripted and from the controllers, mixed) went through the snapshot from the title into Stage 1's fight; the View hold recentred without a quick save | |
+| Window-only FXAA skipped with a headset session | vr-gpu, 2026-11-27 | Turnip trace: the 1.2 ms full-res pass after each Merge gone | |
+| Frame-end depth fill as a deferred depth clear | vr-gpu, 2026-11-27 | copy pass 1.8 to 0.75 ms an eye at 4x; identity L/R with the change in one eye: single edge pixels only | |
+| Same see-through oval in both eyes of a field | vr-gpu, 2026-11-27 | scenario hold's first field: no one-eye dither (h2, h3) against round 11's h1 | |
+| Held eye clear of what's right at it | vr-gpu, 2026-11-27 | dissolve within 1 m from the hold's second field (h4 at 3 m: wall and bench beside the eye gone in both eyes); band 0.9 to 7.8% of the lower half | |

@@ -9,6 +9,7 @@
 #include "GS/Renderers/Vulkan/VKBuilders.h"
 #include "GS/Renderers/Vulkan/VKShaderCache.h"
 #include "GS/Renderers/Vulkan/VKSwapChain.h"
+#include "Stereo.h"
 #include "StereoVK.h" // pcsx2gs (Kamite): VR, OpenXR makes the instance and device and shares the queue
 #include "GS/Renderers/Common/GSDevice.h"
 
@@ -3370,6 +3371,9 @@ void GSDeviceVK::BeginRenderPassForStretchRect(
 void GSDeviceVK::DoStretchRect(GSTextureVK* sTex, const GSVector4& sRect, GSTextureVK* dTex, const GSVector4& dRect,
 	VkPipeline pipeline, Filter filter, bool allow_discard)
 {
+	if (pcsx2gs::stereo::LogFieldNow())
+		std::fprintf(stderr, "[vr-rp] stretch %p %dx%d -> %p %dx%d%s\n", (void*)sTex, sTex->GetWidth(), sTex->GetHeight(), (void*)dTex,
+			dTex ? dTex->GetWidth() : 0, dTex ? dTex->GetHeight() : 0, dTex && dTex->IsDepthStencil() ? " depth" : "");
 	if (sTex->GetLayout() != GSTextureVK::Layout::ShaderReadOnly)
 	{
 		// can't transition in a render pass
@@ -5841,6 +5845,12 @@ bool GSDeviceVK::InRenderPass()
 
 void GSDeviceVK::BeginRenderPass(VkRenderPass rp, const GSVector4i& rect)
 {
+	if (pcsx2gs::stereo::LogFieldNow())
+		std::fprintf(stderr, "[vr-rp] %s %ux%u rt %p %s ds %p %s area %d,%d %dx%d\n", "begin",
+			m_current_render_target ? m_current_render_target->GetWidth() : 0u, m_current_render_target ? m_current_render_target->GetHeight() : 0u,
+			(void*)m_current_render_target, m_current_render_target && m_current_render_target->GetState() == GSTexture::State::Cleared ? "cleared" : "",
+			(void*)m_current_depth_target, m_current_depth_target && m_current_depth_target->GetState() == GSTexture::State::Cleared ? "cleared" : "",
+			rect.x, rect.y, rect.width(), rect.height());
 	if (m_current_render_pass != VK_NULL_HANDLE)
 		EndRenderPass();
 
@@ -5861,6 +5871,12 @@ void GSDeviceVK::BeginRenderPass(VkRenderPass rp, const GSVector4i& rect)
 
 void GSDeviceVK::BeginClearRenderPass(VkRenderPass rp, const GSVector4i& rect, const VkClearValue* cv, u32 cv_count)
 {
+	if (pcsx2gs::stereo::LogFieldNow())
+		std::fprintf(stderr, "[vr-rp] %s %ux%u rt %p %s ds %p %s area %d,%d %dx%d\n", "begin-clear",
+			m_current_render_target ? m_current_render_target->GetWidth() : 0u, m_current_render_target ? m_current_render_target->GetHeight() : 0u,
+			(void*)m_current_render_target, m_current_render_target && m_current_render_target->GetState() == GSTexture::State::Cleared ? "cleared" : "",
+			(void*)m_current_depth_target, m_current_depth_target && m_current_depth_target->GetState() == GSTexture::State::Cleared ? "cleared" : "",
+			rect.x, rect.y, rect.width(), rect.height());
 	if (m_current_render_pass != VK_NULL_HANDLE)
 		EndRenderPass();
 
@@ -6351,6 +6367,11 @@ void GSDeviceVK::ExternalFeedbackBarrier(GSTextureVK* tex)
 
 void GSDeviceVK::RenderHW(GSHWDrawConfig& config)
 {
+	if (pcsx2gs::stereo::LogFieldNow())
+		std::fprintf(stderr, "[vr-rp] hw rt %p ds %p tex %p date %d datm %d one_barrier %d full_barrier %d ztst %d zwe %d blend %d alpha_second %d dst_alpha %d area %d,%d,%d,%d\n",
+			(void*)config.rt, (void*)config.ds, (void*)config.tex, (int)config.ps.date, (int)config.datm, (int)config.require_one_barrier,
+			(int)config.require_full_barrier, (int)config.depth.ztst, (int)config.depth.zwe, (int)config.blend.enable, (int)config.alpha_second_pass.enable,
+			(int)config.destination_alpha, config.drawarea.x, config.drawarea.y, config.drawarea.z, config.drawarea.w);
 	if (config.tex && ((config.rt == config.tex) || (config.ds == config.tex)) && !config.ps.tex_is_fb)
 	{
 		if (config.rt == config.tex)

@@ -1805,6 +1805,8 @@ namespace pcsx2gs::stereo
 
 	GSTexture* EyeTexture(int eye) { return (eye == 0 || eye == 1) ? g_eyeTex[eye] : nullptr; }
 	uint32_t EyeSerial() { return g_serial.load(std::memory_order_relaxed); }
+	int DrawingEye() { return g_eye; }
+	bool LogFieldNow() { return g_drawLog && g_eye == 0; }
 
 	Stats GetStats()
 	{

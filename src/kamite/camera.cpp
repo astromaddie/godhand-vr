@@ -695,7 +695,46 @@ namespace kamite
             const bool held = (camera & PS2_RAM_MASK) == g_vrHeld && g_vrHeld != 0;
             if (held)
             {
-                seeThroughOff();
+                // Round 12: what sits right at the held eye (a boardwalk post or railing with no collision where the
+                // eye's probes look) dissolves, and nothing else: the oval covers the whole view and hides scenery
+                // nearer than 1 m to the eye (all of it inside 0.9 m). The floor is always further than that (the eye
+                // is 0.3 m or more above Gene's middle), the shader keeps the ground anyway, and the fighters are
+                // never scenery, so round 10's band can't come back. PS2X_VR_HOLD_DISSOLVE=0: off as before.
+                // (A number there is the reach in metres instead, for checking it: 3 shows it plainly.)
+                static const float dissolveReach = [] { const char *v = std::getenv("PS2X_VR_HOLD_DISSOLVE"); return v && *v ? std::fmax(0.0f, std::strtof(v, nullptr)) : 1.0f; }();
+                const bool dissolveOn = dissolveReach > 0.0f;
+                const auto validHeld = [](uint32_t p) { return p >= 0x100000u && p < PS2_RDRAM_SIZE - 0x1000u; };
+                uint32_t player = 0, at = 0;
+                if (dissolveOn && g_seeThrough.load(std::memory_order_relaxed) && validHeld(camera))
+                    std::memcpy(&player, rdram + kPlayerPointer, sizeof(player));
+                if (validHeld(player))
+                    std::memcpy(&at, rdram + player + 0xF0u, sizeof(at));
+                float hm[16], hinv[16];
+                if (validHeld(at))
+                    std::memcpy(hm, rdram + camera, sizeof(hm));
+                if (!validHeld(at) || !invert(hm, hinv))
+                {
+                    seeThroughOff();
+                    return;
+                }
+                const float hc[3] = {loadFloat(rdram, at), loadFloat(rdram, at + 4u) + 0.95f, loadFloat(rdram, at + 8u)};
+                float he[3];
+                for (int i = 0; i < 3; ++i)
+                    he[i] = loadFloat(rdram, camera + 0x210u + 4u * i);
+                const Clip hcl = project(hm, hc);
+                if (!(hcl.w > 0.05f) || !std::isfinite(hcl.x + hcl.y + he[0] + he[1] + he[2]))
+                {
+                    seeThroughOff();
+                    return;
+                }
+                char htext[680];
+                int hl = std::snprintf(htext, sizeof(htext), "%.2f %.2f %.2f %.2f %.4f %.4f %.3f %.3f %.5f %.5f %.5f %.5f", hcl.x / hcl.w,
+                                       hcl.y / hcl.w, 8000.0f, 8000.0f, dissolveReach, 0.1f, 1.0f, 0.5f, he[0], he[1], he[2], hc[1] - 0.95f + 0.3f);
+                for (int i = 0; i < 16 && hl > 0 && hl < static_cast<int>(sizeof(htext)); ++i)
+                    hl += std::snprintf(htext + hl, sizeof(htext) - static_cast<size_t>(hl), " %.9g", hinv[i]);
+                if (hl > 0 && hl < static_cast<int>(sizeof(htext)))
+                    std::snprintf(htext + hl, sizeof(htext) - static_cast<size_t>(hl), " 1.000 %.5f %.5f %.5f", hc[0], hc[1], hc[2]);
+                g_seeSent = GSPcsx2Backend::SetOption("see_through", htext);
                 return;
             }
             if (camera != g_playerCamera.load(std::memory_order_relaxed))
@@ -1399,6 +1438,30 @@ namespace kamite
             *partnerAcross = std::fabs(dx * g_hv.dir[1] - dz * g_hv.dir[0]); // their spread across the view
         }
 
+        // Something within a metre in front of the eye, off the line to the middle (round 11: a boardwalk post right
+        // before the held eye filled a third of the view while the line itself was clear). Short lines fan out from the
+        // eye toward the middle, 10 to 40 degrees either side, at the eye's height and 0.6 m under it.
+        float g_hvNearFrom = -1.0f, g_hvNearTo = -1.0f; // the last holdClear: blocked near the eye at, moved in to (m; -1 none)
+        bool holdNearBlocked(const uint8_t *rdram, const float *eye, const float *aim)
+        {
+            const float fx = aim[0] - eye[0], fz = aim[2] - eye[2];
+            const float flat = std::sqrt(fx * fx + fz * fz);
+            if (!(flat > 0.01f))
+                return false;
+            static const float angles[] = {0.17f, -0.17f, 0.44f, -0.44f, 0.70f, -0.70f};
+            for (const float drop : {0.0f, 0.6f})
+                for (const float a : angles)
+                {
+                    const float c = std::cos(a), s = std::sin(a);
+                    const float dx = (fx * c - fz * s) / flat, dz = (fx * s + fz * c) / flat;
+                    const float from[3] = {eye[0], eye[1] - drop, eye[2]};
+                    const float to[3] = {from[0] + dx, from[1], from[2] + dz};
+                    if (segmentFirstHit(rdram, from, to) < 1.0f)
+                        return true;
+                }
+            return false;
+        }
+
         // The eye a little in front of the first wall on the line from the middle to where it wants to be.
         void holdClear(const uint8_t *rdram, const float *aim, float dist, float out[3], float *clear)
         {
@@ -1406,10 +1469,34 @@ namespace kamite
             const float t = segmentFirstHit(rdram, aim, want);
             const float len = std::sqrt(dist * dist + g_hv.rise * g_hv.rise);
             // 0.4 m short of the wall, and never nearer the middle than 1.2 m across the floor.
-            const float k = t >= 1.0f ? 1.0f : std::fmax(t - 0.4f / len, 1.2f / std::fmax(dist, 1.2f));
-            *clear = t >= 1.0f ? dist : dist * k;
-            for (int i = 0; i < 3; ++i)
-                out[i] = aim[i] + (want[i] - aim[i]) * k;
+            const float kMin = 1.2f / std::fmax(dist, 1.2f);
+            float k = t >= 1.0f ? 1.0f : std::fmax(t - 0.4f / len, kMin);
+            // Then in along the line, 0.25 m at a time, until nothing sits right in front of the eye. If no spot before
+            // the 1.2 m floor clears (a narrow alley's side walls), the first spot stays. PS2X_VR_HOLD_NEAR=0: off.
+            static const bool nearOn = [] { const char *v = std::getenv("PS2X_VR_HOLD_NEAR"); return !(v && *v && std::strcmp(v, "0") == 0); }();
+            const auto at = [&](float kk, float p[3]) {
+                for (int i = 0; i < 3; ++i)
+                    p[i] = aim[i] + (want[i] - aim[i]) * kk;
+            };
+            float p[3];
+            at(k, p);
+            g_hvNearFrom = g_hvNearTo = -1.0f;
+            if (nearOn && holdNearBlocked(rdram, p, aim))
+            {
+                g_hvNearFrom = dist * k;
+                for (float kk = k - 0.25f / len; kk >= kMin - 1e-4f; kk -= 0.25f / len)
+                {
+                    at(kk, p);
+                    if (!holdNearBlocked(rdram, p, aim))
+                    {
+                        k = kk;
+                        g_hvNearTo = dist * k;
+                        break;
+                    }
+                }
+            }
+            *clear = dist * k;
+            at(k, out);
         }
 
         // The held camera's eye and look point for this update; false if the player camera gives no heading.
@@ -1462,9 +1549,10 @@ namespace kamite
                 eye[i] = g_hv.centre[i] + (at[i] - g_hv.centre[i]) * (clear > 1e-3f ? g_hv.dist / clear : 1.0f);
             std::memcpy(look, g_hv.centre, sizeof(g_hv.centre));
             if (!g_hv.set)
-                std::fprintf(stderr, "[vr] game camera 0x%X held: the player camera %.2f m back across the floor; held at %.2f m (fit %.2f, clear %.2f), %s\n",
+                std::fprintf(stderr, "[vr] game camera 0x%X held: the player camera %.2f m back across the floor; held at %.2f m (fit %.2f, clear %.2f), %s; near the eye %s %.2f -> %.2f\n",
                              camera, std::hypot(pcEye[0] - pcLook[0], pcEye[2] - pcLook[2]), g_hv.dist, fit, clear,
-                             g_hv.partner ? "framing Gene and his enemy" : "framing Gene");
+                             g_hv.partner ? "framing Gene and his enemy" : "framing Gene",
+                             g_hvNearFrom < 0.0f ? "clear" : g_hvNearTo < 0.0f ? "blocked, kept" : "blocked, in", g_hvNearFrom, g_hvNearTo);
             g_hv.set = true;
             return true;
         }

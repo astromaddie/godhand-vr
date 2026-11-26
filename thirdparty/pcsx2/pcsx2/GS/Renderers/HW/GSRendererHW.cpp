@@ -10,6 +10,7 @@
 #include "GS/GSGL.h"
 #include "GS/GSPerfMon.h"
 #include "GS/GSUtil.h"
+#include "Stereo.h" // pcsx2gs (Kamite): VR stereo (compat/Stereo.cpp)
 #include "Host.h"
 #include "common/Console.h"
 #include "common/BitUtils.h"
@@ -5303,6 +5304,46 @@ void GSRendererHW::Draw()
 	bool skip_draw = false;
 	if (!GSConfig.UserHacks_DisableSafeFeatures && is_possible_mem_clear)
 		skip_draw = TryTargetClear(rt, ds, preserve_rt_color, preserve_depth);
+
+	// pcsx2gs (Kamite): VR. God Hand ends each frame by copying its scene into the display buffer with full-frame
+	// sprites that also write one constant depth (ALWAYS) over the whole depth buffer, which the next frame's clear
+	// overwrites. That depth fill cost a full-resolution depth attachment written in sysmem, per eye (about 0.9 ms
+	// each at 4x). Here it becomes the depth buffer's deferred clear to the same value, and the sprite draws without
+	// depth: the depth buffer holds what the draw would have left, and if nothing reads it before the next clear the
+	// clear never runs. Stereo only (the flat title keeps PCSX2's path); PS2X_VR_DEPTH_FILL=0 turns it off, =right
+	// does it in the right eye only (with PS2X_VR_STEREO=identity, the left eye is the check picture). A later sprite
+	// writing the same depth onto that pending clear (the game's second copy sprite, which doesn't count as a full
+	// cover) changes nothing in the depth buffer, so it draws without depth as well.
+	if (!skip_draw && rt && ds && pcsx2gs::stereo::On() && !m_using_temp_z && !m_texture_shuffle && !m_channel_shuffle &&
+		m_vt.m_primclass == GS_SPRITE_CLASS && m_cached_ctx.DepthWrite() && IsDepthAlwaysPassing() && m_vt.m_eq.z)
+	{
+		static const int fill_mode = [] { const char* v = std::getenv("PS2X_VR_DEPTH_FILL"); return (v && v[0] == '0') ? 0 : (v && v[0] == 'r') ? 2 : 1; }();
+		const u32 max_z = 0xFFFFFFFF >> (GSLocalMemory::m_psm[m_cached_ctx.ZBUF.PSM].fmt * 8);
+		const u32 z = std::min(max_z, m_vertex->buff[1].XYZ.Z);
+		const float d = static_cast<float>(z) * 0x1p-32f;
+		const bool whole = !preserve_depth && m_r.rintersect(ds->m_valid).eq(ds->m_valid);
+		const bool same = ds->m_dirty.empty() && ds->m_texture->GetState() == GSTexture::State::Cleared && ds->m_texture->GetClearDepth() == d;
+		if ((whole || same) && (fill_mode == 1 || (fill_mode == 2 && pcsx2gs::stereo::DrawingEye() == 1)))
+		{
+			if (!same)
+			{
+				g_gs_device->ClearDepth(ds->m_texture, d);
+				ds->m_dirty.clear();
+				ds->m_alpha_max = z >> 24;
+				ds->m_alpha_min = z >> 24;
+				if (GSLocalMemory::m_psm[ds->m_TEX0.PSM].bpp == 16)
+				{
+					ds->m_alpha_max &= 128;
+					ds->m_alpha_min &= 128;
+				}
+			}
+			if (pcsx2gs::stereo::LogFieldNow())
+				std::fprintf(stderr, "[vr-rp] depth fill %u %s, the draw without depth\n", z, same ? "already pending" : "as a deferred clear");
+			m_cached_ctx.ZBUF.ZMSK = 1;
+			m_cached_ctx.TEST.ZTST = ZTST_ALWAYS;
+			ds = nullptr;
+		}
+	}
 
 	if (rt)
 	{
