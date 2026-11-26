@@ -27,6 +27,7 @@
 #include "MemoryTypes.h"
 #include "MTGS.h"
 #include "PerformanceMetrics.h"
+#include "Stereo.h"
 #include "R5900.h"
 #include "VMManager.h"
 #include "common/CrashHandler.h"
@@ -673,6 +674,7 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 
 void PerformanceMetrics::OnGPUPresent(float gpu_time, u64 vs_invocations, u64 ps_invocations)
 {
+	pcsx2gs::stereo::NoteGpuTime(gpu_time); // VR's [vr-perf] line (nothing when stereo is off)
 }
 
 void PerformanceMetrics::SetGSSWThreadCount(u32 count)

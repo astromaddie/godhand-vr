@@ -38,6 +38,9 @@ public:
     // Any thread: an option the DLL changes while running (pcsx2gs_set_option, e.g. "dof" "0"); false = this DLL
     // does not have it.
     static bool SetOption(const char *key, const char *value);
+    // VR (PS2X_VR_STEREO): the head as the headset saw it last, relative to the recentred view: yaw (radians, left
+    // positive), pitch (radians, up positive). False without a headset.
+    static bool GetVrView(float *values, uint32_t count);
     // Any thread: a new internal resolution multiplier, handed to the DLL on the GS thread at its next present.
     static void SetScale(float scale);
     // Any thread: another graphics API ("vulkan" / "dx11") while running. The main thread makes a new child window (one

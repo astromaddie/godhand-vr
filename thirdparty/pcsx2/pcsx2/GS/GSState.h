@@ -544,9 +544,10 @@ public:
 		GIFRegTRXPOS tr_pos;
 		GIFRegTRXREG tr_reg;
 		bool tr_write;
+		std::vector<u8> tr_data; // a host-to-local transfer's bytes received but not written yet (start..end)
 		u32 why; // KamiteSaveState's reasons, for the log
 	};
-	// False when the state can't be carried over (a transfer with data not yet written, draw buffering).
+	// False when the state can't be carried over (draw buffering, a draw environment of its own).
 	bool KamiteSaveState(KamiteState& s);
 	void KamiteLoadState(const KamiteState& s);
 

@@ -9,6 +9,7 @@
 #include "GS/Renderers/Vulkan/VKBuilders.h"
 #include "GS/Renderers/Vulkan/VKShaderCache.h"
 #include "GS/Renderers/Vulkan/VKSwapChain.h"
+#include "StereoVK.h" // pcsx2gs (Kamite): VR, OpenXR makes the instance and device and shares the queue
 #include "GS/Renderers/Common/GSDevice.h"
 
 #include "BuildVersion.h"
@@ -25,6 +26,7 @@
 #include "imgui.h"
 
 #include <bit>
+#include <chrono>
 #include <limits>
 #include <mutex>
 #include <sstream>
@@ -191,7 +193,9 @@ VkInstance GSDeviceVK::CreateVulkanInstance(const WindowInfo& wi, OptionalExtens
 	}
 
 	VkInstance instance;
-	VkResult res = vkCreateInstance(&instance_create_info, nullptr, &instance);
+	const pcsx2gs::stereo::vk::Hooks* xr_hooks = pcsx2gs::stereo::vk::GetHooks(); // pcsx2gs (Kamite): VR
+	VkResult res = xr_hooks ? xr_hooks->create_instance(&instance_create_info, &instance) :
+	                          vkCreateInstance(&instance_create_info, nullptr, &instance);
 	if (res != VK_SUCCESS)
 	{
 		LOG_VULKAN_ERROR(res, "vkCreateInstance failed: ");
@@ -722,7 +726,9 @@ bool GSDeviceVK::CreateDevice(VkSurfaceKHR surface, bool enable_validation_layer
 			Vulkan::AddPointerToChain(&device_info, &timeline_semaphore_feature);
 	}
 
-	VkResult res = vkCreateDevice(m_physical_device, &device_info, nullptr, &m_device);
+	const pcsx2gs::stereo::vk::Hooks* xr_hooks = pcsx2gs::stereo::vk::GetHooks(); // pcsx2gs (Kamite): VR
+	VkResult res = xr_hooks ? xr_hooks->create_device(m_physical_device, &device_info, &m_device) :
+	                          vkCreateDevice(m_physical_device, &device_info, nullptr, &m_device);
 	if (res != VK_SUCCESS)
 	{
 		LOG_VULKAN_ERROR(res, "vkCreateDevice failed: ");
@@ -1191,6 +1197,9 @@ void GSDeviceVK::WaitForFenceCounter(u64 fence_counter)
 
 void GSDeviceVK::WaitForGPUIdle()
 {
+	std::unique_lock<std::mutex> xr_queue; // pcsx2gs (Kamite): VR, the queue is shared with OpenXR (compat/StereoVK.h)
+	if (pcsx2gs::stereo::vk::QueueLockOn())
+		xr_queue = std::unique_lock<std::mutex>(pcsx2gs::stereo::vk::QueueMutex());
 	vkDeviceWaitIdle(m_device);
 }
 
@@ -1466,6 +1475,14 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		submit_info.pNext = &timeline_info;
 	}
 
+	// pcsx2gs (Kamite): VR, the queue is shared with OpenXR's runtime (compat/StereoVK.h): held through the present.
+	std::unique_lock<std::mutex> xr_queue;
+	if (pcsx2gs::stereo::vk::QueueLockOn())
+	{
+		const auto xr_t0 = std::chrono::steady_clock::now();
+		xr_queue = std::unique_lock<std::mutex>(pcsx2gs::stereo::vk::QueueMutex());
+		pcsx2gs::stereo::vk::NoteQueueWait(std::chrono::duration<double>(std::chrono::steady_clock::now() - xr_t0).count());
+	}
 	res = vkQueueSubmit(m_graphics_queue, 1, &submit_info, resources.fence);
 	if (res != VK_SUCCESS)
 	{
@@ -2768,6 +2785,13 @@ bool GSDeviceVK::CreateDeviceAndSwapChain()
 	{
 		INFO_LOG("{} GPU requested, using first ({})", is_default_gpu ? "Default" : "No", gpus[0].second.name);
 		m_physical_device = gpus[0].first;
+	}
+
+	// pcsx2gs (Kamite): VR, the GPU the headset runs on.
+	if (const pcsx2gs::stereo::vk::Hooks* xr_hooks = pcsx2gs::stereo::vk::GetHooks())
+	{
+		if (const VkPhysicalDevice xr_physical = xr_hooks->physical_device(m_instance))
+			m_physical_device = xr_physical;
 	}
 
 	// Read device physical memory properties, we need it for allocating buffers

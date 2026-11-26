@@ -31,8 +31,25 @@ namespace pcsx2gs::stereo
 	};
 	// Any thread: the poses the next field's eyes are drawn with (the XR thread, or the flat test's fixed eyes).
 	void SetEyes(const EyePose eyes[2]);
-	// Any thread: the game camera's world-to-screen matrix (column-major, as camera.cpp's project uses it).
-	void SetCamera(const float m[16]);
+	// Any thread: the game camera's world-to-screen matrix (column-major, as camera.cpp's project uses it), and the
+	// turn camera.cpp gave it toward the head (radians: yaw about world up as Steer() gives it, pitch up).
+	void SetCamera(const float m[16], float steer_yaw = 0.0f, float steer_pitch = 0.0f);
+	// Any thread: where the head looks relative to the game camera's own heading, for camera.cpp to turn the camera
+	// there (yaw, pitch; radians). False without a headset or a camera.
+	bool Steer(float& yaw, float& pitch);
+
+	// Settings (GHR.ini [VR], sent by the game as the "vr_settings" option; settings-standard.md key names).
+	struct Settings
+	{
+		float world_scale = 1.0f;      // apparent size of the world: 2 = twice as big (eyes and head move half as far)
+		float head_translation = 1.0f; // head-centre movement, 0-2
+		float hud_distance = 1.5f;     // metres to the HUD and menu plane
+		float hud_fov = 40.0f;         // degrees: how tall the game's 448 lines look on that plane
+		bool level_pitch = true;       // comfort: the view keeps the game camera's heading; pitch and roll from the head
+		bool head_steer = true;        // the game camera turns to where the head looks (gameplay camera only)
+	};
+	void SetSettings(const Settings& s);
+	Settings GetSettings();
 
 	// GS thread. Bridge's Gif: the field's stream, kept for the second eye.
 	void Record(const uint8_t* data, uint32_t qwc);
@@ -50,7 +67,7 @@ namespace pcsx2gs::stereo
 		uint16_t* indices;
 		uint32_t nindices;
 		int prim_class; // GS_PRIM_CLASS
-		bool tme, fst;
+		bool tme, fst, abe; // ABE: alpha blending on
 		uint32_t frame_fbp, frame_fbw, frame_psm, zbuf_zbp, zbuf_zmsk;
 		uint32_t tex_tbp;
 		int ofx, ofy;               // XYOFFSET in 1/16 pixels
@@ -68,7 +85,33 @@ namespace pcsx2gs::stereo
 	struct Stats
 	{
 		uint64_t fields, replayed, skipped, draws_world, draws_hud, draws_flat, tris_dropped, copies;
+		uint64_t camera_mid_field; // fields whose camera changed while their stream came in
 		double replay_ms;
+		double gpu_ms; uint64_t gpu_presents; // GPU time per present (both eyes and the copies), from PCSX2's timer
 	};
 	Stats GetStats();
+	void NoteGpuTime(float ms); // PerformanceMetrics::OnGPUPresent
+
+	// The headset (StereoXR.cpp; Linux, with the runtime's libopenxr_loader.so.1). PS2X_VR_XR=0 keeps it off.
+	namespace xr
+	{
+		void BeforeDevice(); // GS thread, before the GS opens its device: OpenXR's instance, and the Vulkan hooks
+		void AfterOpen();    // GS thread, after it opened: session, swapchains, the eye thread
+		void Stop();         // GS thread, before the device closes
+		bool Active();       // a session is running
+		// GS thread, at the field's end: each eye's picture (src: the frame's part of it, in texels) into the
+		// swapchains, shown with the poses it was drawn for.
+		void SubmitEyes(GSTexture* const eyes[2], const int src[4], const EyePose used[2]);
+		void AfterPresent(); // GS thread, after GSvsync: the eye images go back to the runtime once submitted
+		// The eye thread's [vr-perf] numbers since the last call (any thread).
+		struct Perf
+		{
+			double seconds, fps; uint64_t frames, missed, submitted, fresh;
+			double wait_ms, gpu_wait_ms, cpu_ms, copy_ms;
+			uint32_t eye_w, eye_h; double period_ms; int state; bool should_render;
+			double hold_ms, hold_max_ms; // the queue lock held by xrBeginFrame and xrEndFrame, per frame and the longest
+			double queue_wait_ms;        // PCSX2's submits and presents waiting for the lock, over the whole stretch
+		};
+		bool TakePerf(Perf& p);
+	}
 }

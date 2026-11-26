@@ -49,6 +49,7 @@ namespace pcsx2gs::stereo
 			double x = 0, y = 0, z = 0;
 		};
 		Vec3 operator-(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+		Vec3 operator+(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 		Vec3 operator*(Vec3 a, double s) { return {a.x * s, a.y * s, a.z * s}; }
 		double Dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 		Vec3 Cross(Vec3 a, Vec3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
@@ -81,8 +82,24 @@ namespace pcsx2gs::stereo
 		std::mutex g_inputMutex;
 		float g_cameraM[16] = {};
 		bool g_cameraSet = false;
+		uint32_t g_cameraSerial = 0;     // counts SetCamera calls
+		float g_steerYaw = 0, g_steerPitch = 0; // the turn camera.cpp gave the camera toward the head
 		EyePose g_eyes[2] = {};
 		bool g_eyesSet = false;
+		// GHR.ini [VR] reaches here as PS2X_VR_<KEY> (the game's ini loader sets them); "vr_settings" changes them live.
+		Settings g_settings = []() {
+			Settings s;
+			s.world_scale = std::clamp(EnvFloat("PS2X_VR_WORLD_SCALE", s.world_scale), 0.1f, 10.0f);
+			s.head_translation = std::clamp(EnvFloat("PS2X_VR_HEAD_TRANSLATION", s.head_translation), 0.0f, 2.0f);
+			s.hud_distance = std::clamp(EnvFloat("PS2X_VR_HUD_DISTANCE", EnvFloat("PS2X_VR_HUD_DEPTH", s.hud_distance)), 0.3f, 10.0f);
+			s.hud_fov = std::clamp(EnvFloat("PS2X_VR_HUD_FOV", s.hud_fov), 10.0f, 120.0f);
+			s.level_pitch = EnvFloat("PS2X_VR_LEVEL_PITCH", 1.0f) != 0.0f;
+			s.head_steer = EnvFloat("PS2X_VR_HEAD_STEER", 1.0f) != 0.0f;
+			return s;
+		}();
+		// Where the head looks relative to the game camera's own heading (SetEyes, for camera.cpp).
+		bool g_steerValid = false;
+		float g_wantYaw = 0, g_wantPitch = 0;
 
 		// GS thread state.
 		Camera g_cam;
@@ -105,12 +122,35 @@ namespace pcsx2gs::stereo
 		std::atomic<uint32_t> g_serial{0};
 		uint32_t g_whyStart = 0, g_whyEnd = 0, g_diagFields = 0;
 		GSTexture* g_eyeTex[2] = {};
+		EyePose g_used[2] = {};        // the poses this field's eyes are drawn with (shown with them)
+		uint32_t g_fieldCamera = 0;    // the camera serial the field started with
+		int g_frameRect[4] = {0, 0, 0, 0}; // the scene's scissor (GS pixels) in the last world draw
+		// PS2X_VR_DRAWLOG=<n>: every draw of every n-th replayed field (the left eye's pass) and the rule it got (stderr).
+		uint32_t g_drawLogField = 0;
+		bool g_drawLog = false;
+		// Depth against Q in this field's world draws, Z = A + B Q (a least-squares fit): the depth of billboards drawn
+		// with Q = 1 (dust, smoke) comes from their Z through it.
+		double g_zn = 0, g_zq = 0, g_zz = 0, g_zqq = 0, g_zqz = 0;
+		bool ZFit(double& a, double& b)
+		{
+			const double den = g_zn * g_zqq - g_zq * g_zq;
+			if (g_zn < 6 || !(std::fabs(den) > 1e-12))
+				return false;
+			b = (g_zn * g_zqz - g_zq * g_zz) / den;
+			a = (g_zz - b * g_zq) / g_zn;
+			return b > 0 && std::isfinite(a + b);
+		}
 
 		std::mutex g_statsMutex;
 		Stats g_stats = {};
 
-		float HudDepth() { static const float d = std::max(0.3f, EnvFloat("PS2X_VR_HUD_DEPTH", 1.5f)); return d; }
+		Settings Current()
+		{
+			std::lock_guard<std::mutex> lock(g_inputMutex);
+			return g_settings;
+		}
 		float Ipd() { static const float d = std::clamp(EnvFloat("PS2X_VR_IPD", 0.064f), 0.0f, 0.1f); return d; }
+		Vec3 RotY(Vec3 v, double a) { return {v.x * std::cos(a) + v.z * std::sin(a), v.y, -v.x * std::sin(a) + v.z * std::cos(a)}; }
 
 		uint64_t Key(uint32_t bp, int type) { return (static_cast<uint64_t>(type) << 32) | bp; }
 
@@ -152,6 +192,8 @@ namespace pcsx2gs::stereo
 			bool cameraSet;
 			EyePose eyes[2];
 			bool eyesSet;
+			double steerYaw;
+			const Settings set = Current();
 			{
 				std::lock_guard<std::mutex> lock(g_inputMutex);
 				std::memcpy(m, g_cameraM, sizeof(m));
@@ -159,6 +201,8 @@ namespace pcsx2gs::stereo
 				eyes[0] = g_eyes[0];
 				eyes[1] = g_eyes[1];
 				eyesSet = g_eyesSet;
+				steerYaw = g_steerYaw;
+				g_fieldCamera = g_cameraSerial;
 			}
 			const Camera cam = cameraSet ? CameraFromMatrix(m) : Camera{};
 			if (cam.valid)
@@ -173,6 +217,19 @@ namespace pcsx2gs::stereo
 					eyes[e] = EyePose{{0, 0, 0, 1}, {(e == 0 ? -0.5f : 0.5f) * Ipd(), 0, 0}, -t, t, t, -t};
 				}
 			}
+			g_used[0] = eyes[0];
+			g_used[1] = eyes[1];
+			// World scale and head translation (settings-standard.md 5): the head's centre moves head_translation times
+			// as far, and both it and the eyes' offsets from it shrink by the world's apparent size.
+			{
+				float c[3];
+				for (int k = 0; k < 3; k++)
+					c[k] = 0.5f * (eyes[0].position[k] + eyes[1].position[k]);
+				const float ws = std::clamp(set.world_scale, 0.1f, 10.0f), ht = std::clamp(set.head_translation, 0.0f, 2.0f);
+				for (int e = 0; e < 2; e++)
+					for (int k = 0; k < 3; k++)
+						eyes[e].position[k] = (c[k] * ht + (eyes[e].position[k] - c[k])) / ws;
+			}
 			for (int e = 0; e < 2; e++)
 			{
 				EyeXf& xf = g_xf[e];
@@ -184,13 +241,26 @@ namespace pcsx2gs::stereo
 				double B[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
 				if (mode == Full && g_cam.valid)
 				{
-					const Vec3 up{g_cam.right.y, g_cam.down.y, g_cam.fwd.y}; // world up in camera coords
-					const Vec3 down = Unit(up * -1.0);
-					Vec3 fwd = Unit(Vec3{0, 0, 1} - down * Dot(Vec3{0, 0, 1}, down));
-					if (Dot(fwd, fwd) < 0.5)
-						fwd = Vec3{0, 0, 1};
-					const Vec3 right = Cross(down, fwd);
-					const Vec3 cols[3] = {right, down, fwd};
+					// The base frame, in world: the camera's own (level_pitch off) or leveled onto world up (on), turned
+					// back by the steering camera.cpp applied so the head's turn isn't counted twice. Then into camera
+					// coordinates.
+					Vec3 wr = g_cam.right, wd = g_cam.down, wf = g_cam.fwd;
+					if (set.level_pitch)
+					{
+						wd = Vec3{0, -1, 0};
+						wf = Unit(Vec3{g_cam.fwd.x, 0, g_cam.fwd.z});
+						if (Dot(wf, wf) < 0.5)
+							wf = Unit(Vec3{-g_cam.down.x, 0, -g_cam.down.z}); // looking straight down: the top of the picture
+						wr = Cross(wd, wf);
+						// keep the camera's handedness: right should agree with the camera's right
+						if (Dot(wr, g_cam.right) < 0)
+							wr = wr * -1.0;
+					}
+					wr = RotY(wr, -steerYaw);
+					wd = RotY(wd, -steerYaw);
+					wf = RotY(wf, -steerYaw);
+					const auto toCam = [](Vec3 w) { return Vec3{Dot(w, g_cam.right), Dot(w, g_cam.down), Dot(w, g_cam.fwd)}; };
+					const Vec3 cols[3] = {toCam(wr), toCam(wd), toCam(wf)};
 					for (int c = 0; c < 3; c++)
 					{
 						B[0 * 3 + c] = (&cols[c].x)[0];
@@ -407,13 +477,74 @@ namespace pcsx2gs::stereo
 		g_eyes[0] = eyes[0];
 		g_eyes[1] = eyes[1];
 		g_eyesSet = true;
+		// Where the head looks, as a turn of the game camera's own heading (the same RotY convention camera.cpp turns
+		// it with): the head's forward in the leveled frame, its yaw about up and its pitch. OpenXR: -z forward, +y up.
+		const float* q = eyes[0].orientation;
+		const double fx = -2.0 * (q[0] * q[2] + q[1] * q[3]), fy = -2.0 * (q[1] * q[2] - q[0] * q[3]),
+					 fz = -(1.0 - 2.0 * (q[0] * q[0] + q[1] * q[1]));
+		const Camera cam = g_cameraSet ? CameraFromMatrix(g_cameraM) : Camera{};
+		if (!cam.valid)
+		{
+			g_steerValid = false;
+			return;
+		}
+		// The base heading in world (the camera's forward, flattened, turned back by the steering it has) and its right.
+		Vec3 base = Unit(Vec3{cam.fwd.x, 0, cam.fwd.z});
+		if (Dot(base, base) < 0.5)
+		{
+			g_steerValid = false;
+			return;
+		}
+		base = RotY(base, -g_steerYaw);
+		Vec3 right = Cross(Vec3{0, -1, 0}, base);
+		if (Dot(right, cam.right) < 0)
+			right = right * -1.0;
+		// The head's forward in world: OpenXR's x is the base's right, -z its forward, y world up.
+		const Vec3 want = Unit(right * fx + base * (-fz) + Vec3{0, 1, 0} * fy);
+		const double yaw = std::atan2(base.z * want.x - base.x * want.z, base.x * want.x + base.z * want.z);
+		g_wantYaw = static_cast<float>(yaw);
+		// Aimed at the middle of the eyes' fov, not the head's forward: the Frame's lenses see further down than up.
+		const double centre = 0.25 * (std::atan(eyes[0].tan_up) + std::atan(eyes[0].tan_down) + std::atan(eyes[1].tan_up) +
+										 std::atan(eyes[1].tan_down));
+		g_wantPitch = static_cast<float>(std::asin(std::clamp(want.y, -1.0, 1.0)) + (std::isfinite(centre) ? centre : 0.0));
+		g_steerValid = true;
 	}
 
-	void SetCamera(const float m[16])
+	void SetCamera(const float m[16], float steer_yaw, float steer_pitch)
 	{
 		std::lock_guard<std::mutex> lock(g_inputMutex);
 		std::memcpy(g_cameraM, m, sizeof(g_cameraM));
 		g_cameraSet = true;
+		g_cameraSerial++;
+		g_steerYaw = steer_yaw;
+		g_steerPitch = steer_pitch;
+	}
+
+	bool Steer(float& yaw, float& pitch)
+	{
+		std::lock_guard<std::mutex> lock(g_inputMutex);
+		if (!g_steerValid || !g_settings.head_steer || g_mode.load(std::memory_order_relaxed) != Full)
+			return false;
+		yaw = g_wantYaw;
+		pitch = g_wantPitch;
+		return true;
+	}
+
+	void SetSettings(const Settings& s)
+	{
+		std::lock_guard<std::mutex> lock(g_inputMutex);
+		g_settings = s;
+	}
+
+	Settings GetSettings() { return Current(); }
+
+	void NoteGpuTime(float ms)
+	{
+		if (!On())
+			return;
+		std::lock_guard<std::mutex> lock(g_statsMutex);
+		g_stats.gpu_ms += ms;
+		g_stats.gpu_presents++;
 	}
 
 	void Record(const uint8_t* data, uint32_t qwc)
@@ -425,9 +556,41 @@ namespace pcsx2gs::stereo
 			g_fieldStarted = true;
 			g_startOk = g_gs_renderer->KamiteSaveState(g_start);
 			g_eye = 0;
+			g_zn = g_zq = g_zz = g_zqq = g_zqz = 0;
 			PrepareEyes();
+			static const uint32_t logEvery = static_cast<uint32_t>(EnvFloat("PS2X_VR_DRAWLOG", 0.0f));
+			g_drawLog = logEvery && (g_serial.load(std::memory_order_relaxed) + 1) % logEvery == 0;
 		}
 		g_stream.insert(g_stream.end(), data, data + static_cast<size_t>(qwc) * 16u);
+	}
+
+	namespace
+	{
+		void LogDraw(const DrawCtx& d, const char* rule)
+		{
+			if (!g_drawLog || g_eye != 0)
+				return;
+			int x0 = 0xFFFF, x1 = 0, y0 = 0xFFFF, y1 = 0;
+			float q0 = 1e30f, q1 = -1e30f;
+			uint32_t z0 = 0xFFFFFFFFu, z1 = 0;
+			for (uint32_t i = 0; i < d.nverts; i++)
+			{
+				x0 = std::min<int>(x0, d.verts[i].XYZ.X);
+				x1 = std::max<int>(x1, d.verts[i].XYZ.X);
+				y0 = std::min<int>(y0, d.verts[i].XYZ.Y);
+				y1 = std::max<int>(y1, d.verts[i].XYZ.Y);
+				q0 = std::min(q0, d.verts[i].RGBAQ.Q);
+				q1 = std::max(q1, d.verts[i].RGBAQ.Q);
+				z0 = std::min<uint32_t>(z0, d.verts[i].XYZ.Z);
+				z1 = std::max<uint32_t>(z1, d.verts[i].XYZ.Z);
+			}
+			const GSVertex& v = d.verts[0];
+			std::fprintf(stderr, "[vr-draw] eye %d %s: prim %d tme %d fst %d fb %x/%u psm %x z %x%s tex %x n %u box %.1f..%.1f x %.1f..%.1f q %g..%g z %u..%u abe %d "
+								 "rgba %02x%02x%02x%02x scissor %d..%d x %d..%d\n",
+				g_eye, rule, d.prim_class, d.tme, d.fst, d.frame_fbp, d.frame_fbw, d.frame_psm, d.zbuf_zbp, d.zbuf_zmsk ? " (masked)" : "",
+				d.tex_tbp, d.nverts, (x0 - d.ofx) / 16.0, (x1 - d.ofx) / 16.0, (y0 - d.ofy) / 16.0, (y1 - d.ofy) / 16.0, q0, q1, z0, z1, d.abe,
+				v.RGBAQ.R, v.RGBAQ.G, v.RGBAQ.B, v.RGBAQ.A, d.scax0, d.scax1, d.scay0, d.scay1);
+		}
 	}
 
 	void PrepareDraw(const DrawCtx& d)
@@ -443,33 +606,97 @@ namespace pcsx2gs::stereo
 		if (!IsDisplay(d.frame_fbp, d.dispfb) && !(d.disp_fbw && d.frame_fbw >= d.disp_fbw))
 		{
 			g_stats.draws_flat++;
+			LogDraw(d, "offscreen");
 			return;
+		}
+		if (g_frameRect[2] <= g_frameRect[0]) // until a world draw gives it: the scene buffer's scissor (boot, title)
+		{
+			g_frameRect[0] = d.scax0;
+			g_frameRect[1] = d.scay0;
+			g_frameRect[2] = d.scax1 + 1;
+			g_frameRect[3] = d.scay1 + 1;
 		}
 		const double pcx = d.ofx / 16.0 + 0.5 * (d.scax0 + d.scax1 + 1);
 		const double pcy = d.ofy / 16.0 + 0.5 * (d.scay0 + d.scay1 + 1);
 		const double hw = 0.5 * (d.scax1 - d.scax0 + 1), hh = 0.5 * (d.scay1 - d.scay0 + 1);
 		const bool triangles = d.prim_class == GS_TRIANGLE_CLASS;
-		// The game's camera, or a stand-in for screens drawn before any camera (2D only): 40 degrees tall.
+		// The game's camera for world draws. 2D (HUD, menus, screens drawn before any camera) gets a camera of its own,
+		// hud_fov tall, so the HUD keeps its size whatever fov the game camera has (it's wide in VR).
+		const Settings set = Current();
 		Camera cam = g_cam;
-		if (!cam.valid)
+		const bool full = g_mode.load(std::memory_order_relaxed) == Full;
+		if (!cam.valid || (full && !(triangles && d.tme && !d.fst)))
 		{
 			cam.cx = pcx;
 			cam.cy = pcy;
-			cam.fy = hh / std::tan(20.0 * 3.14159265358979 / 180.0);
+			cam.fy = hh / std::tan(0.5 * std::clamp<double>(set.hud_fov, 10.0, 120.0) * 3.14159265358979 / 180.0);
 			cam.fx = cam.fy * (hw / hh) / (4.0 / 3.0);
 		}
 		std::vector<uint8_t> bad;
 		bool anyBad = false;
-		if (triangles && d.tme && !d.fst)
+		const int mode = g_mode.load(std::memory_order_relaxed);
+		// Perspective-textured triangles. Q = 1 on every vertex is a picture drawn with STQ, not perspective: a billboard
+		// (its depth from Z, through this field's world draws' Z against Q) or, with no world drawn yet, 2D (the boot
+		// logos and the title are drawn this way). The identity gate keeps the game's draws exactly as they are.
+		bool stq = triangles && d.tme && !d.fst, unitQ = false;
+		double za = 0, zb = 0;
+		if (stq)
 		{
+			unitQ = true;
+			for (uint32_t i = 0; i < d.nverts && unitQ; i++)
+				unitQ = d.verts[i].RGBAQ.Q == 1.0f;
+			// A billboard is an effect: no depth writes, and a depth from its Z between 0.2 and 400 m. The HUD (also Q = 1)
+			// writes depth.
+			if (unitQ && (mode == Identity || !d.zbuf_zmsk || !ZFit(za, zb)))
+				stq = false;
+			for (uint32_t i = 0; i < d.nverts && stq && unitQ; i++)
+			{
+				const double w = zb / (d.verts[i].XYZ.Z - za);
+				stq = w > 0.2 && w < 400.0;
+			}
+		}
+		if (full) // the game camera for what gets re-projected, the HUD's own for the rest
+		{
+			const Camera hud = cam.valid ? cam : Camera{};
+			if (stq)
+				cam = g_cam;
+			else if (cam.fx == g_cam.fx && cam.fy == g_cam.fy && g_cam.valid)
+			{
+				cam.cx = pcx;
+				cam.cy = pcy;
+				cam.fy = hh / std::tan(0.5 * std::clamp<double>(set.hud_fov, 10.0, 120.0) * 3.14159265358979 / 180.0);
+				cam.fx = cam.fy * (hw / hh) / (4.0 / 3.0);
+			}
+			(void)hud;
+		}
+		if (stq)
+		{
+			LogDraw(d, unitQ ? "billboard" : "world");
 			if (!g_cam.valid)
 				return;
 			g_stats.draws_world++;
+			if (!unitQ)
+			{
+				g_frameRect[0] = d.scax0;
+				g_frameRect[1] = d.scay0;
+				g_frameRect[2] = d.scax1 + 1;
+				g_frameRect[3] = d.scay1 + 1;
+				if (g_eye == 0)
+					for (uint32_t i = 0; i < d.nverts; i++)
+					{
+						const double q = d.verts[i].RGBAQ.Q, z = d.verts[i].XYZ.Z;
+						g_zn += 1;
+						g_zq += q;
+						g_zz += z;
+						g_zqq += q * q;
+						g_zqz += q * z;
+					}
+			}
 			bad.assign(d.nverts, 0);
 			for (uint32_t i = 0; i < d.nverts; i++)
 			{
 				GSVertex& v = d.verts[i];
-				const float q = v.RGBAQ.Q;
+				const float q = unitQ ? static_cast<float>((v.XYZ.Z - za) / zb) : v.RGBAQ.Q;
 				if (!(q > 0.0f) || !std::isfinite(q))
 				{
 					bad[i] = 1;
@@ -488,12 +715,13 @@ namespace pcsx2gs::stereo
 				}
 				const double q2 = 1.0 / pe[2];
 				const double r = q2 / q;
+				const double rt = q2 / v.RGBAQ.Q; // texture coordinates: against the Q they were drawn with
 				v.XYZ.X = static_cast<u16>(std::lround(X * 16.0));
 				v.XYZ.Y = static_cast<u16>(std::lround(Y * 16.0));
-				v.ST.S = static_cast<float>(v.ST.S * r);
-				v.ST.T = static_cast<float>(v.ST.T * r);
+				v.ST.S = static_cast<float>(v.ST.S * rt);
+				v.ST.T = static_cast<float>(v.ST.T * rt);
 				v.RGBAQ.Q = static_cast<float>(q2);
-				v.XYZ.Z = static_cast<u32>(std::clamp(std::llround(v.XYZ.Z * r), 0ll, 0xFFFFFFll));
+				v.XYZ.Z = static_cast<u32>(std::clamp(unitQ ? std::llround(za + zb * q2) : std::llround(v.XYZ.Z * r), 0ll, 0xFFFFFFll));
 			}
 		}
 		else
@@ -502,6 +730,7 @@ namespace pcsx2gs::stereo
 			if (d.tme && ReadsPicture(d.tex_tbp))
 			{
 				g_stats.draws_flat++;
+				LogDraw(d, "reads-picture");
 				return;
 			}
 			if (!d.tme)
@@ -517,11 +746,25 @@ namespace pcsx2gs::stereo
 				if ((x1 - x0) / 16.0 >= 2.0 * hw * 0.95 && (y1 - y0) / 16.0 >= 2.0 * hh * 0.95)
 				{
 					g_stats.draws_flat++;
+					LogDraw(d, "full-screen");
+					// The clear (black, alpha 0, no blending): opaque in the eyes. The game's fog pass paints teal by the
+					// frame's alpha at the end of the field, so whatever the world doesn't cover (all of it on the PS2,
+					// not in an eye) would come out teal; with alpha 0x80 it stays black.
+					if (mode != Identity && !d.abe)
+					{
+						bool black = true;
+						for (uint32_t i = 0; i < d.nverts && black; i++)
+							black = (d.verts[i].RGBAQ.U32[0] & 0xFFFFFFFFu) == 0;
+						if (black)
+							for (uint32_t i = 0; i < d.nverts; i++)
+								d.verts[i].RGBAQ.A = 0x80;
+					}
 					return;
 				}
 			}
 			g_stats.draws_hud++;
-			const double D = HudDepth();
+			LogDraw(d, "hud");
+			const double D = std::clamp<double>(set.hud_distance, 0.3, 10.0);
 			bad.assign(d.nverts, 0);
 			for (uint32_t i = 0; i < d.nverts; i++)
 			{
@@ -577,6 +820,14 @@ namespace pcsx2gs::stereo
 			return; // no GIF data this field: the eyes keep their pictures
 		const auto t0 = std::chrono::steady_clock::now();
 		g_gs_renderer->Flush(GSState::VSYNC);
+		{
+			std::lock_guard<std::mutex> lock(g_inputMutex);
+			if (g_cameraSerial != g_fieldCamera)
+			{
+				std::lock_guard<std::mutex> slock(g_statsMutex);
+				g_stats.camera_mid_field++;
+			}
+		}
 		const bool endOk = g_gs_renderer->KamiteSaveState(g_end);
 		const std::vector<Touched> touchedL = g_touched;
 		if (g_startOk && endOk && !g_stream.empty())
@@ -634,6 +885,16 @@ namespace pcsx2gs::stereo
 			g_eyeTex[e] = it != g_store[e].end() ? it->second : nullptr;
 		}
 		DumpEyes();
+		g_drawLog = false;
+		// The headset: this field's eye pictures into the swapchains, with the poses they were drawn for.
+		if (g_eyeTex[0] && g_eyeTex[1] && g_frameRect[2] > g_frameRect[0] && g_frameRect[3] > g_frameRect[1])
+		{
+			const float scale = g_gs_renderer->GetUpscaleMultiplier();
+			const int src[4] = {static_cast<int>(g_frameRect[0] * scale), static_cast<int>(g_frameRect[1] * scale),
+				std::min(static_cast<int>(g_frameRect[2] * scale), g_eyeTex[0]->GetWidth()),
+				std::min(static_cast<int>(g_frameRect[3] * scale), g_eyeTex[0]->GetHeight())};
+			xr::SubmitEyes(g_eyeTex, src, g_used);
+		}
 		g_stream.clear();
 		g_touched.clear();
 		g_fieldStarted = false;

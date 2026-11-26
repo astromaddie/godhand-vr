@@ -142,6 +142,26 @@ FRAME_TITLE=GodHandFrameVR tools/steam_frame/frame.sh disc-link
 The virtual pad didn't reach the game from the new shortcut in my runs (the keyboard did), so check Steam Input's
 setting for that shortcut before trusting `frame.sh pad` there.
 
+### Round 2 (2026-11-26): the headset
+
+- `GodHandFrameVR` is a real OpenXR app now. The runtime makes PCSX2's Vulkan instance and device, the GS copies each
+  field's two eye pictures into 2160x2160 swapchains, and an eye thread paced by `xrWaitFrame` submits them with the
+  poses they were drawn for. The details are in `docs/VR_ARCHITECTURE.md`.
+- `build.sh` builds Khronos' OpenXR loader (SDK 1.1.63, pinned) with the same zig toolchain and puts it in the package
+  as `lib/libopenxr_loader.so.1`. The Steam Linux Runtime container doesn't have one on the library path, which is
+  why other ports on the Frame ship their own too. Only the VR title opens it.
+- The player camera turns where your head looks and draws 120 degrees tall, so the eyes are full of game instead of
+  black. GHR.ini `[VR]` has the settings (`world_scale`, `hud_distance`, `level_pitch` and the rest).
+- Fixed: the teal blobs and corner wedges (the game's fog pass painting what the world didn't cover, and dust
+  billboards placed 1 m from the camera), the boot logos, title and Dolby screen coming out as tilted planes (they're
+  drawn with Q = 1 and were taken for world), and the fields skipped with a transfer mid-flight (0 in about 62,000
+  now).
+- Not fixed: with the headset loop on, the Stage 1 fight ran at 70 to 80% speed in my forced-render runs, while the
+  same build without it held 100%. The busy numbers are all low, so I haven't found where the GS thread waits yet.
+- Scripted input into the fight with the keyboard: Escape at the title, Space for New Game, Space for Normal once its
+  menu is up (it takes about 12 s), then one Escape and Space to skip the intro. A second Escape lands in the pause
+  menu, which is what sent the earlier runs into the Techniques screen.
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws

@@ -2611,6 +2611,7 @@ void GSState::FlushPrim()
 			d.prim_class = static_cast<int>(GSUtil::GetPrimClass(PRIM->PRIM));
 			d.tme = PRIM->TME;
 			d.fst = PRIM->FST;
+			d.abe = PRIM->ABE;
 			d.frame_fbp = m_context->FRAME.FBP;
 			d.frame_fbw = m_context->FRAME.FBW;
 			d.frame_psm = m_context->FRAME.PSM;
@@ -7729,9 +7730,15 @@ bool GSState::KamiteSaveState(KamiteState& s)
 	s.tr_pos = m_tr.m_pos;
 	s.tr_reg = m_tr.m_reg;
 	s.tr_write = m_tr.write;
+	// A transfer mid-flight at the field's edge: the bytes it has but hasn't written yet go along (the replay's
+	// stream brings the rest again).
+	if (m_tr.write && m_tr.buff && m_tr.end > m_tr.start)
+		s.tr_data.assign(m_tr.buff + m_tr.start, m_tr.buff + m_tr.end);
+	else
+		s.tr_data.clear();
 	s.why = (m_tr.end != m_tr.start ? 4 : 0) |
 			(m_draw_env != &m_env ? 8 : 0) | ((GSConfig.UserHacks_DrawBuffering && m_used_buffers_idx > 1) ? 16 : 0);
-	return fits && m_tr.end == m_tr.start && m_draw_env == &m_env;
+	return fits && m_draw_env == &m_env;
 }
 
 void GSState::KamiteLoadState(const KamiteState& s)
@@ -7769,6 +7776,8 @@ void GSState::KamiteLoadState(const KamiteState& s)
 	m_tr.m_pos = s.tr_pos;
 	m_tr.m_reg = s.tr_reg;
 	m_tr.write = s.tr_write;
+	if (!s.tr_data.empty() && m_tr.buff)
+		std::memcpy(m_tr.buff + m_tr.start, s.tr_data.data(), s.tr_data.size());
 	m_draw_env = &m_env;
 	PRIM = &m_env.PRIM;
 	UpdateContext();

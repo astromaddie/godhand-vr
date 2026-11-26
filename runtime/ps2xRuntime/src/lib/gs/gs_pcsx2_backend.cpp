@@ -69,6 +69,7 @@ namespace
     void(__cdecl *g_setOverlayText)(const float *, const uint32_t *, const char *, uint32_t) = nullptr; // pcsx2gs_set_overlay_text
     void(__cdecl *g_setScreen)(const Pcsx2GsScreenItem *, uint32_t, const char *, uint32_t) = nullptr; // pcsx2gs_set_screen
     int(__cdecl *g_setApi)(const char *, void *, uint32_t, uint32_t) = nullptr; // pcsx2gs_set_api, when the DLL has it
+    int(__cdecl *g_vrView)(float *, uint32_t) = nullptr; // pcsx2gs_vr_view (VR builds of the DLL)
     const std::chrono::steady_clock::time_point g_processStart = std::chrono::steady_clock::now();
     NativeWindow g_parent = nullptr;
     NativeWindow g_child = nullptr;
@@ -540,6 +541,7 @@ bool GSPcsx2Backend::Requested()
         g_setScreen = reinterpret_cast<void(__cdecl *)(const Pcsx2GsScreenItem *, uint32_t, const char *, uint32_t)>(
             GetProcAddress(module, "pcsx2gs_set_screen"));
         g_setApi = reinterpret_cast<int(__cdecl *)(const char *, void *, uint32_t, uint32_t)>(GetProcAddress(module, "pcsx2gs_set_api"));
+        g_vrView = reinterpret_cast<int(__cdecl *)(float *, uint32_t)>(GetProcAddress(module, "pcsx2gs_vr_view"));
         if (!g_api)
         {
             std::fprintf(stderr, "[gs] pcsx2gs.dll has no matching pcsx2gs_get_api (version %u); using the built-in GS\n",
@@ -828,6 +830,11 @@ bool GSPcsx2Backend::SetOption(const char *key, const char *value)
         return false;
     g_setOption(key, value);
     return true;
+}
+
+bool GSPcsx2Backend::GetVrView(float *values, uint32_t count)
+{
+    return g_vrView && g_vrView(values, count) != 0;
 }
 
 void GSPcsx2Backend::SetScale(float scale)
@@ -1249,6 +1256,7 @@ bool GSPcsx2Backend::Active() { return false; }
 void GSPcsx2Backend::SetOsd(const char *, uint32_t, float, const char *) {}
 void GSPcsx2Backend::SetMenu(void *, void *) {}
 bool GSPcsx2Backend::SetOption(const char *, const char *) { return false; }
+bool GSPcsx2Backend::GetVrView(float *, uint32_t) { return false; }
 void GSPcsx2Backend::SetScale(float) {}
 bool GSPcsx2Backend::SetGraphicsApi(const char *) { return false; }
 bool GSPcsx2Backend::GraphicsApiBusy() { return false; }
