@@ -37,6 +37,10 @@ namespace pcsx2gs::stereo
 	// Any thread: where the head looks relative to the game camera's own heading, for camera.cpp to turn the camera
 	// there (yaw, pitch; radians). False without a headset or a camera.
 	bool Steer(float& yaw, float& pitch);
+	// Any thread: the game plays a cutscene or a movie (GameWork EVENT or MOVIE). With cutscenes = cinema (GHR.ini [VR],
+	// the default) such fields go on a screen ahead (cinema_distance, cinema_width), the game's own view with the eyes
+	// the IPD apart, from the field after the change on.
+	void SetCutscene(bool on);
 
 	// Settings (GHR.ini [VR], sent by the game as the "vr_settings" option; settings-standard.md key names).
 	struct Settings
@@ -74,8 +78,12 @@ namespace pcsx2gs::stereo
 		int scax0, scax1, scay0, scay1;
 		uint32_t dispfb[2];          // DISPFB FBP of both circuits (0xFFFFFFFF = off)
 		uint32_t disp_fbw;           // the shown circuit's DISPFB FBW
+		uint64_t prim, alpha, test, tex0; // raw registers, for the draw log
+		uint32_t fba, fbmsk, pabe, fogcol;
+		bool clip = false;          // out: draw this one inside clip_rect only (the cinema screen), scissor units
+		int clip_rect[4] = {};      // x0, y0, x1, y1 (inclusive)
 	};
-	void PrepareDraw(const DrawCtx& d);
+	void PrepareDraw(DrawCtx& d);
 	// GSState's TRXDIR handler: a transfer starts (dir 0 host to local, 1 local to host, 2 local to local). Diagnostics
 	// only (PS2X_VR_DRAWLOG, PS2X_VR_WATCH).
 	void NoteTransfer(int dir, uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t dbp, uint32_t dbw, uint32_t dpsm,

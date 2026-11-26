@@ -987,6 +987,12 @@ namespace pcsx2gs
     {
         if (!g_seeThroughOn.load(std::memory_order_relaxed))
             return false;
+        // VR: the oval and its inverse matrix are the flat camera's. In a re-projected eye they hid a checkerboard
+        // oval of the ground in front of Gene (the teal beside the life gauge), so it's off there; the identity gate
+        // keeps it, as flat.
+        const int vrMode = pcsx2gs::stereo::g_mode.load(std::memory_order_relaxed);
+        if (vrMode == pcsx2gs::stereo::Full || vrMode == pcsx2gs::stereo::Ipd)
+            return false;
         if (g_frame.load(std::memory_order_relaxed) - g_seeThroughFrame.load(std::memory_order_relaxed) > 8u)
             return false;
         std::lock_guard<std::mutex> lock(g_seeThroughMutex);
@@ -1053,6 +1059,11 @@ PCSX2GS_EXPORT void pcsx2gs_set_option(const char *key, const char *value)
             at = end;
         }
         pcsx2gs::stereo::SetCamera(m, steer[0], steer[1]);
+        return;
+    }
+    if (std::strcmp(key, "vr_scene") == 0) // VR: "1" while the game plays a cutscene or a movie (camera.cpp)
+    {
+        pcsx2gs::stereo::SetCutscene(value && value[0] == '1');
         return;
     }
     if (std::strcmp(key, "vr_settings") == 0) // VR: GHR.ini [VR], "key=value key=value"

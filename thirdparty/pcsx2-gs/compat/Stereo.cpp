@@ -159,69 +159,36 @@ namespace pcsx2gs::stereo
 		std::mutex g_statsMutex;
 		Stats g_stats = {};
 
-		// The pause menu (Full mode). A pause field draws no world: it blurs the last picture into the scene buffer and
-		// draws the menu as one full-frame 2D picture, which goes on the HUD plane. On the PS2 the menu covers the
-		// screen; in an eye the rest is whatever the scene buffer holds (the fog teal). So in such a field, right before
-		// its first 2D draw into the scene, each eye's last world picture goes into the scene buffer, dimmed: the menu
-		// panel floats in front of the frozen stereo world.
-		GSTexture* g_lastWorld[2] = {};
-		uint32_t g_passWorld = 0;   // perspective world draws in this eye's pass so far
-		bool g_passBlur = false;     // this pass drew a full-frame 2D picture into the scene with no world before it
-		bool g_passBackdrop = false; // the frozen world went in already this pass
+		// This eye's pass: its perspective world draws so far, and the targets it drew into (a target's first draw is
+		// where the game clears it).
+		uint32_t g_passWorld = 0;
+		std::vector<uint32_t> g_passTargets;
 		void PassReset()
 		{
 			g_passWorld = 0;
-			g_passBlur = false;
-			g_passBackdrop = false;
+			g_passTargets.clear();
 		}
-		// A buffer this field drew into, other than the scene itself (the blur's).
-		bool DrawnBuffer(uint32_t tbp, uint32_t scene)
+		bool FirstDrawInto(uint32_t fbp)
 		{
-			if (tbp == scene)
-				return false;
-			for (const Touched& t : g_touched)
-				if (t.bp == tbp && t.type == GSTextureCache::RenderTarget)
-					return true;
-			return false;
+			for (uint32_t t : g_passTargets)
+				if (t == fbp)
+					return false;
+			g_passTargets.push_back(fbp);
+			return true;
 		}
-		// Off unless PS2X_VR_PAUSE_WORLD=1: not working yet (the pause menu still showed teal round it, 2026-11-26).
-		bool PauseWorldOn()
+
+		// The cinema (cutscenes = cinema, Full mode): the game's own view with the eyes the IPD apart, on a screen
+		// cinema_distance ahead, cinema_width wide, at head height in the recentred space. The game asks for it
+		// (vr_scene) and it holds for whole fields: the flag is read once at a field's start.
+		std::atomic<bool> g_cutsceneWanted{false};
+		bool g_fieldCinema = false;
+		bool CinemaOn()
 		{
-			static const bool on = EnvFloat("PS2X_VR_PAUSE_WORLD", 0.0f) != 0.0f;
+			static const bool on = []() {
+				const char* v = std::getenv("PS2X_VR_CUTSCENES");
+				return !(v && std::strcmp(v, "immersive") == 0);
+			}();
 			return on;
-		}
-		void FrozenWorld(const DrawCtx& d)
-		{
-			GSTexture* src = g_lastWorld[g_eye];
-			if (!src || !g_texture_cache)
-				return;
-			GSTextureCache::Target* target = g_texture_cache->GetExactTarget(d.frame_fbp << 5, d.frame_fbw, GSTextureCache::RenderTarget, (d.frame_fbp << 5) + 1);
-			GSTexture* live = target ? target->m_texture : nullptr;
-			if (!live || live->IsDepthStencil())
-				return;
-			static const float dim = std::clamp(EnvFloat("PS2X_VR_PAUSE_DIM", 0.45f), 0.0f, 1.0f);
-			const float params[4] = {dim, 1.0f, 0.8f, 1.0f}; // brightness, contrast, saturation, gamma (shadeboost.glsl)
-			g_gs_device->KamiteShadeBoost(src, live, params);
-			g_passBackdrop = true;
-		}
-		void KeepWorld()
-		{
-			for (int e = 0; e < 2; e++)
-			{
-				GSTexture* eye = g_eyeTex[e];
-				if (!eye || eye->IsDepthStencil())
-					continue;
-				GSTexture*& copy = g_lastWorld[e];
-				if (copy && (copy->GetSize() != eye->GetSize() || copy->GetFormat() != eye->GetFormat()))
-				{
-					g_gs_device->Recycle(copy);
-					copy = nullptr;
-				}
-				if (!copy)
-					copy = g_gs_device->CreateRenderTarget(eye->GetWidth(), eye->GetHeight(), eye->GetFormat(), false, false);
-				if (copy)
-					g_gs_device->CopyRect(eye, copy, GSVector4i(0, 0, eye->GetWidth(), eye->GetHeight()), 0, 0);
-			}
 		}
 
 		Settings Current()
@@ -229,7 +196,7 @@ namespace pcsx2gs::stereo
 			std::lock_guard<std::mutex> lock(g_inputMutex);
 			return g_settings;
 		}
-		float Ipd() { static const float d = std::clamp(EnvFloat("PS2X_VR_IPD", 0.064f), 0.0f, 0.1f); return d; }
+		float EyeIpd() { static const float d = std::clamp(EnvFloat("PS2X_VR_IPD", 0.064f), 0.0f, 0.1f); return d; }
 		Vec3 RotY(Vec3 v, double a) { return {v.x * std::cos(a) + v.z * std::sin(a), v.y, -v.x * std::sin(a) + v.z * std::cos(a)}; }
 
 		uint64_t Key(uint32_t bp, int type) { return (static_cast<uint64_t>(type) << 32) | bp; }
@@ -294,7 +261,7 @@ namespace pcsx2gs::stereo
 				const float t = std::clamp(EnvFloat("PS2X_VR_TAN", 1.0f), 0.2f, 3.0f);
 				for (int e = 0; e < 2; e++)
 				{
-					eyes[e] = EyePose{{0, 0, 0, 1}, {(e == 0 ? -0.5f : 0.5f) * Ipd(), 0, 0}, -t, t, t, -t};
+					eyes[e] = EyePose{{0, 0, 0, 1}, {(e == 0 ? -0.5f : 0.5f) * EyeIpd(), 0, 0}, -t, t, t, -t};
 				}
 			}
 			g_used[0] = eyes[0];
@@ -467,6 +434,50 @@ namespace pcsx2gs::stereo
 				pe[i] = xf.a[i * 3 + 0] * pc[0] + xf.a[i * 3 + 1] * pc[1] + xf.a[i * 3 + 2] * pc[2] + xf.b[i];
 		}
 
+		// A point of the game's screen (dx, dy: GS pixels from its centre; the screen is 2 * hw pixels wide) on the
+		// cinema screen, projected for the eye being drawn. shift: the eye's offset along the screen (metres), the
+		// IPD's half for the world's pictures so that far things sit far behind the screen and Gene a little behind
+		// it; 0 for 2D (letterbox, subtitles: on the screen).
+		bool CinemaPoint(double dx, double dy, double hw, double shift, double pcx, double pcy, double hh, double& X, double& Y, double& ez)
+		{
+			static const double D = std::clamp(EnvFloat("PS2X_VR_CINEMA_DISTANCE", 3.0f), 1.0f, 20.0f);
+			static const double W = std::clamp(EnvFloat("PS2X_VR_CINEMA_WIDTH", 3.6f), 0.5f, 30.0f);
+			const double m = W / (2.0 * hw);
+			const double pr[3] = {dx * m + shift, -dy * m, -D}; // recentred space, OpenXR axes (y up, -z ahead)
+			const EyePose& e = g_used[g_eye];
+			double R[9];
+			QuatMatrix(e.orientation, R);
+			const double v[3] = {pr[0] - e.position[0], pr[1] - e.position[1], pr[2] - e.position[2]};
+			double l[3];
+			for (int i = 0; i < 3; i++)
+				l[i] = R[0 * 3 + i] * v[0] + R[1 * 3 + i] * v[1] + R[2 * 3 + i] * v[2];
+			const double pe[3] = {l[0], -l[1], -l[2]}; // the eye's axes as the projection takes them: y down, z ahead
+			ez = pe[2];
+			return Project(g_xf[g_eye], pcx, pcy, hw, hh, pe, X, Y);
+		}
+
+		// The cinema screen's bounding box in this eye (scissor units), for the GS to clip a cinema draw to: the game
+		// clips to a guard band wider than its screen, and those parts would hang off the screen.
+		void CinemaClip(DrawCtx& d, double hw, double hh, double shift, double pcx, double pcy)
+		{
+			double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+			for (int c = 0; c < 4; c++)
+			{
+				double X, Y, ez;
+				if (!CinemaPoint((c & 1) ? hw : -hw, (c & 2) ? hh : -hh, hw, shift, pcx, pcy, hh, X, Y, ez))
+					return; // a corner off the eye's frame: no clip (the screen fills the view)
+				x0 = std::min(x0, X);
+				x1 = std::max(x1, X);
+				y0 = std::min(y0, Y);
+				y1 = std::max(y1, Y);
+			}
+			d.clip = true;
+			d.clip_rect[0] = std::clamp(static_cast<int>(std::floor(x0 - d.ofx / 16.0)), 0, 2047);
+			d.clip_rect[1] = std::clamp(static_cast<int>(std::floor(y0 - d.ofy / 16.0)), 0, 2047);
+			d.clip_rect[2] = std::clamp(static_cast<int>(std::ceil(x1 - d.ofx / 16.0)), 0, 2047);
+			d.clip_rect[3] = std::clamp(static_cast<int>(std::ceil(y1 - d.ofy / 16.0)), 0, 2047);
+		}
+
 		void Store(int eye, const Touched& t)
 		{
 			GSTextureCache::Target* target = g_texture_cache ? g_texture_cache->GetExactTarget(t.bp, t.bw, t.type, t.bp + 1) : nullptr;
@@ -502,6 +513,7 @@ namespace pcsx2gs::stereo
 		}
 
 		// PS2X_VR_DUMP=<dir>: both eye pictures every PS2X_VR_DUMP_EVERY replayed fields (default 300) as BMP.
+		uint32_t g_dumpForce = 0; // fields still to dump whatever the interval: the switch to or from the cinema
 		void DumpEyes()
 		{
 			static const char* dir = std::getenv("PS2X_VR_DUMP");
@@ -509,8 +521,10 @@ namespace pcsx2gs::stereo
 			if (!dir || !*dir)
 				return;
 			const uint32_t serial = g_serial.load(std::memory_order_relaxed);
-			if (serial == 0 || serial % every != 0)
+			if (serial == 0 || (serial % every != 0 && g_dumpForce == 0))
 				return;
+			if (g_dumpForce)
+				g_dumpForce--;
 			for (int e = 0; e < 2; e++)
 			{
 				GSTexture* t = g_eyeTex[e];
@@ -602,6 +616,8 @@ namespace pcsx2gs::stereo
 		g_steerValid = true;
 	}
 
+	void SetCutscene(bool on) { g_cutsceneWanted.store(on, std::memory_order_relaxed); }
+
 	void SetCamera(const float m[16], float steer_yaw, float steer_pitch)
 	{
 		std::lock_guard<std::mutex> lock(g_inputMutex);
@@ -651,6 +667,18 @@ namespace pcsx2gs::stereo
 			ZReset();
 			PassReset();
 			PrepareEyes();
+			// The game clears EVENT a field before its last cutscene picture (the cut out showed one field of the
+			// cutscene camera immersive), so the cinema holds 8 fields after the flag goes.
+			static uint32_t hold = 0;
+			const bool wanted = g_mode.load(std::memory_order_relaxed) == Full && CinemaOn() && g_cutsceneWanted.load(std::memory_order_relaxed);
+			hold = wanted ? 8u : (hold ? hold - 1u : 0u);
+			const bool cinema = wanted || hold > 0;
+			if (cinema != g_fieldCinema)
+				g_dumpForce = 3; // PS2X_VR_DUMP: this field's eyes and the next two
+			if (cinema != g_fieldCinema)
+				std::fprintf(stderr, "[vr] scene: %s from field %u\n", cinema ? "cutscene, on the cinema screen" : "gameplay, immersive",
+					g_serial.load(std::memory_order_relaxed) + 1);
+			g_fieldCinema = cinema;
 			static const uint32_t logEvery = static_cast<uint32_t>(EnvFloat("PS2X_VR_DRAWLOG", 0.0f));
 			g_drawLog = logEvery && (g_serial.load(std::memory_order_relaxed) + 1) % logEvery == 0;
 		}
@@ -711,6 +739,159 @@ namespace pcsx2gs::stereo
 				g_fieldLog += line;
 		}
 
+		// PS2X_VR_SNAP=<dir>: in draw-logged fields from replayed field PS2X_VR_SNAP_FROM on (at most PS2X_VR_SNAP_MAX
+		// fields, default 4), the scene (0xE00) and the display buffer (0) as they are before each change of pass (rule,
+		// target, texture), at the GS's own resolution as colour | alpha (alpha as grey, 0x80 white).
+		uint32_t g_lastFieldWorld = 1; // the last field's world draws (left pass)
+		uint32_t g_snapFields = 0, g_snapSerial = 0xFFFFFFFFu, g_snapIndex = 0, g_snapPrevFb = 0xFFFFFFFFu;
+		char g_snapKey[96] = {};
+		void SnapTarget(uint32_t bp, uint32_t bw, const char* tag)
+		{
+			static const char* dir = std::getenv("PS2X_VR_SNAP");
+			GSTextureCache::Target* target = g_texture_cache ? g_texture_cache->GetExactTarget(bp, bw, GSTextureCache::RenderTarget, bp + 1) : nullptr;
+			GSTexture* t = target ? target->m_texture : nullptr;
+			if (!t || t->IsDepthStencil())
+				return;
+			const u32 w = t->GetWidth(), h = t->GetHeight();
+			std::unique_ptr<GSDownloadTexture> dl = g_gs_device->CreateDownloadTexture(w, h, t->GetFormat());
+			if (!dl)
+				return;
+			const GSVector4i rc(0, 0, w, h);
+			dl->CopyFromTexture(rc, t, rc, 0, true);
+			dl->Flush();
+			if (!dl->Map(rc))
+				return;
+			const int sc = std::max(1, static_cast<int>(g_gs_renderer->GetUpscaleMultiplier() + 0.5f));
+			const u32 ow = w / sc, oh = h / sc, W = ow * 2;
+			char path[1024];
+			std::snprintf(path, sizeof(path), "%s/snap_%06u_%03u_%s.bmp", dir, g_snapSerial, g_snapIndex, tag);
+			if (std::FILE* f = std::fopen(path, "wb"))
+			{
+				const u32 rowBytes = (W * 3u + 3u) & ~3u;
+				u8 header[54] = {'B', 'M'};
+				const auto put32 = [&](u32 o, u32 v) { std::memcpy(header + o, &v, 4); };
+				put32(2, 54u + rowBytes * oh);
+				put32(10, 54u);
+				put32(14, 40u);
+				put32(18, W);
+				put32(22, oh);
+				header[26] = 1;
+				header[28] = 24;
+				put32(34, rowBytes * oh);
+				std::fwrite(header, 1, sizeof(header), f);
+				std::vector<u8> row(rowBytes, 0);
+				const u8* base = dl->GetMapPointer();
+				const u32 pitch = dl->GetMapPitch();
+				for (u32 y = oh; y-- > 0;)
+				{
+					const u8* src = base + static_cast<size_t>(y * sc) * pitch;
+					for (u32 x = 0; x < ow; x++)
+					{
+						const u8* p = src + static_cast<size_t>(x * sc) * 4;
+						row[x * 3 + 0] = p[2];
+						row[x * 3 + 1] = p[1];
+						row[x * 3 + 2] = p[0];
+						const u8 a = static_cast<u8>(std::min(255, p[3] * 2));
+						row[(ow + x) * 3 + 0] = row[(ow + x) * 3 + 1] = row[(ow + x) * 3 + 2] = a;
+					}
+					std::fwrite(row.data(), 1, rowBytes, f);
+				}
+				std::fclose(f);
+			}
+			dl->Unmap();
+		}
+		void Snap(const DrawCtx& d, const char* rule)
+		{
+			static const char* dir = std::getenv("PS2X_VR_SNAP");
+			static const uint32_t from = static_cast<uint32_t>(EnvFloat("PS2X_VR_SNAP_FROM", 0.0f));
+			static const uint32_t most = static_cast<uint32_t>(EnvFloat("PS2X_VR_SNAP_MAX", 4.0f));
+			if (!dir || !*dir || !g_drawLog || g_eye != 0)
+				return;
+			const uint32_t serial = g_serial.load(std::memory_order_relaxed);
+			// PS2X_VR_SNAP_IDLE=<n>: and up to n fields after a field that drew no world (the pause, menus), any time.
+			static const uint32_t idle = static_cast<uint32_t>(EnvFloat("PS2X_VR_SNAP_IDLE", 0.0f));
+			static uint32_t idleFields = 0;
+			if (serial != g_snapSerial)
+			{
+				if (g_lastFieldWorld == 0 && idleFields < idle && serial >= from)
+					idleFields++;
+				else if (serial < from || g_snapFields >= most)
+					return;
+				else
+					g_snapFields++;
+				g_snapSerial = serial;
+				g_snapIndex = 0;
+				g_snapKey[0] = 0;
+			}
+			// PS2X_VR_PROBE=x,y (GS pixels): the scene's pixels (x, y) and (x + 1, y) before every draw of the field.
+			static const char* probe = std::getenv("PS2X_VR_PROBE");
+			if (probe && *probe)
+			{
+				int px = 0, py = 0;
+				std::sscanf(probe, "%d,%d", &px, &py);
+				GSTextureCache::Target* target = g_texture_cache ? g_texture_cache->GetExactTarget(0xE00, 8, GSTextureCache::RenderTarget, 0xE01) : nullptr;
+				GSTexture* t = target ? target->m_texture : nullptr;
+				static std::unique_ptr<GSDownloadTexture> dl;
+				static GSVector2i dlSize;
+				if (t && !t->IsDepthStencil())
+				{
+					if (!dl || dlSize != t->GetSize())
+					{
+						dl = g_gs_device->CreateDownloadTexture(t->GetWidth(), t->GetHeight(), t->GetFormat());
+						dlSize = t->GetSize();
+					}
+					const int sc = std::max(1, static_cast<int>(g_gs_renderer->GetUpscaleMultiplier() + 0.5f));
+					const GSVector4i rc(px * sc + sc / 2, py * sc + sc / 2, px * sc + sc / 2 + sc + 1, py * sc + sc / 2 + 1);
+					if (dl && rc.z <= t->GetWidth() && rc.w <= t->GetHeight())
+					{
+						dl->CopyFromTexture(rc, t, rc, 0, false);
+						dl->Flush();
+						if (dl->Map(rc))
+						{
+							const u8* p = dl->GetMapPointer() + static_cast<size_t>(rc.y) * dl->GetMapPitch() + static_cast<size_t>(rc.x) * 4;
+							const u8* q = p + static_cast<size_t>(sc) * 4;
+							float z[2] = {-1, -1};
+							GSTextureCache::Target* zt = g_texture_cache->GetExactTarget(0x1F00, 8, GSTextureCache::DepthStencil, 0x1F01);
+							GSTexture* ztex = zt ? zt->m_texture : nullptr;
+							static std::unique_ptr<GSDownloadTexture> zdl;
+							if (ztex && ztex->GetSize() == t->GetSize())
+							{
+								if (!zdl)
+									zdl = g_gs_device->CreateDownloadTexture(ztex->GetWidth(), ztex->GetHeight(), ztex->GetFormat());
+								if (zdl)
+								{
+									zdl->CopyFromTexture(rc, ztex, rc, 0, false);
+									zdl->Flush();
+									if (zdl->Map(rc))
+									{
+										const u8* zp = zdl->GetMapPointer() + static_cast<size_t>(rc.y) * zdl->GetMapPitch() + static_cast<size_t>(rc.x) * 4;
+										std::memcpy(&z[0], zp, 4);
+										std::memcpy(&z[1], zp + static_cast<size_t>(sc) * 4, 4);
+										zdl->Unmap();
+									}
+								}
+							}
+							std::fprintf(stderr, "[vr-probe] field %u before %s fb %x tex %x: %02x%02x%02x%02x %02x%02x%02x%02x z %.8f %.8f\n", serial, rule,
+								d.frame_fbp, d.tex_tbp, p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3], z[0], z[1]);
+							dl->Unmap();
+						}
+					}
+				}
+			}
+			const bool world = std::strcmp(rule, "world") == 0 || std::strcmp(rule, "billboard") == 0;
+			char key[96];
+			std::snprintf(key, sizeof(key), "%s %x %x", world ? "world" : rule, d.frame_fbp, world ? 0u : d.tex_tbp);
+			if (std::strcmp(key, g_snapKey) == 0)
+				return;
+			std::memcpy(g_snapKey, key, sizeof(key));
+			std::fprintf(stderr, "[vr-snap] field %u #%03u before: %s\n", serial, g_snapIndex, key);
+			SnapTarget(0xE00, 8, "scene");
+			if (d.frame_fbp == 0 || g_snapPrevFb == 0)
+				SnapTarget(0, 8, "disp");
+			g_snapPrevFb = d.frame_fbp;
+			g_snapIndex++;
+		}
+
 		void LogDraw(const DrawCtx& d, const char* rule)
 		{
 			if (g_eye != 0)
@@ -738,13 +919,22 @@ namespace pcsx2gs::stereo
 			if (watchTex >= 0 && d.tme && d.tex_tbp == static_cast<uint32_t>(watchTex) && (x1 - x0) >= 16 * 400 && (y1 - y0) >= 16 * 380)
 				g_watchHit |= 1u << 31;
 			const GSVertex& v = d.verts[0];
-			char line[640];
+			uint32_t f0 = 0xFF, f1 = 0;
+			for (uint32_t i = 0; i < d.nverts; i++)
+			{
+				f0 = std::min(f0, d.verts[i].FOG >> 24);
+				f1 = std::max(f1, d.verts[i].FOG >> 24);
+			}
+			char line[800];
 			std::snprintf(line, sizeof(line), "[vr-draw] eye %d %s: prim %d tme %d fst %d fb %x/%u psm %x z %x%s tex %x n %u box %.1f..%.1f x %.1f..%.1f q %g..%g z %u..%u abe %d "
-								 "rgba %02x%02x%02x%02x scissor %d..%d x %d..%d%s\n",
+								 "rgba %02x%02x%02x%02x scissor %d..%d x %d..%d | regs prim %llx alpha %llx test %llx tex0 %llx fba %u fbmsk %x pabe %u fog %x f %u..%u%s\n",
 				g_eye, rule, d.prim_class, d.tme, d.fst, d.frame_fbp, d.frame_fbw, d.frame_psm, d.zbuf_zbp, d.zbuf_zmsk ? " (masked)" : "",
 				d.tex_tbp, d.nverts, (x0 - d.ofx) / 16.0, (x1 - d.ofx) / 16.0, (y0 - d.ofy) / 16.0, (y1 - d.ofy) / 16.0, q0, q1, z0, z1, d.abe,
-				v.RGBAQ.R, v.RGBAQ.G, v.RGBAQ.B, v.RGBAQ.A, d.scax0, d.scax1, d.scay0, d.scay1, g_note);
+				v.RGBAQ.R, v.RGBAQ.G, v.RGBAQ.B, v.RGBAQ.A, d.scax0, d.scax1, d.scay0, d.scay1, static_cast<unsigned long long>(d.prim),
+				static_cast<unsigned long long>(d.alpha), static_cast<unsigned long long>(d.test), static_cast<unsigned long long>(d.tex0), d.fba,
+				d.fbmsk, d.pabe, d.fogcol, f0, f1, g_note);
 			LogLine(line);
+			Snap(d, rule);
 		}
 	}
 
@@ -763,7 +953,7 @@ namespace pcsx2gs::stereo
 		LogLine(line);
 	}
 
-	void PrepareDraw(const DrawCtx& d)
+	void PrepareDraw(DrawCtx& d)
 	{
 		g_note[0] = 0;
 		Touch(d.frame_fbp << 5, d.frame_fbw, GSTextureCache::RenderTarget);
@@ -900,14 +1090,35 @@ namespace pcsx2gs::stereo
 				const double w = 1.0 / q;
 				const double pc[3] = {(v.XYZ.X / 16.0 - cam.cx) * w / cam.fx, (v.XYZ.Y / 16.0 - cam.cy) * w / cam.fy, w};
 				double pe[3], X, Y;
-				Eye(xf, pc, pe);
-				if (!Project(xf, pcx, pcy, hw, hh, pe, X, Y))
+				double q2;
+				if (g_fieldCinema)
 				{
-					bad[i] = 1;
-					anyBad = true;
-					continue;
+					// The game's view from an eye the IPD apart, then that picture on the cinema screen: S, T and Q
+					// go through the screen's perspective (divided by the eye's depth to the screen point).
+					const double half = (g_eye == 0 ? -0.5 : 0.5) * EyeIpd();
+					const double gz = pc[2], gx = pc[0] - half;
+					double ez = 0;
+					if (!(gz > 0.05) || !CinemaPoint(cam.fx * gx / gz, cam.fy * pc[1] / gz, hw, half, pcx, pcy, hh, X, Y, ez) || !(ez > 0.05))
+					{
+						bad[i] = 1;
+						anyBad = true;
+						continue;
+					}
+					q2 = 1.0 / (gz * ez);
+					if (!d.clip)
+						CinemaClip(d, hw, hh, half, pcx, pcy);
 				}
-				const double q2 = 1.0 / pe[2];
+				else
+				{
+					Eye(xf, pc, pe);
+					if (!Project(xf, pcx, pcy, hw, hh, pe, X, Y))
+					{
+						bad[i] = 1;
+						anyBad = true;
+						continue;
+					}
+					q2 = 1.0 / pe[2];
+				}
 				const double r = q2 / q;
 				const double rt = q2 / v.RGBAQ.Q; // texture coordinates: against the Q they were drawn with
 				v.XYZ.X = static_cast<u16>(std::lround(X * 16.0));
@@ -915,7 +1126,8 @@ namespace pcsx2gs::stereo
 				v.ST.S = static_cast<float>(v.ST.S * rt);
 				v.ST.T = static_cast<float>(v.ST.T * rt);
 				v.RGBAQ.Q = static_cast<float>(q2);
-				v.XYZ.Z = static_cast<u32>(std::clamp(unitQ ? std::llround(za + zb * q2) : std::llround(v.XYZ.Z * r), 0ll, 0xFFFFFFll));
+				const double zq = g_fieldCinema ? 1.0 / pc[2] : q2; // the depth the eye's own view gives (the cinema: the IPD view's)
+				v.XYZ.Z = static_cast<u32>(std::clamp(unitQ ? std::llround(za + zb * zq) : std::llround(v.XYZ.Z * (zq / q)), 0ll, 0xFFFFFFll));
 			}
 		}
 		else
@@ -924,8 +1136,6 @@ namespace pcsx2gs::stereo
 			if (d.tme && ReadsPicture(d.tex_tbp))
 			{
 				g_stats.draws_flat++;
-				if (full && g_passWorld == 0 && d.frame_fbp != d.dispfb[0] && d.frame_fbp != d.dispfb[1] && DrawnBuffer(d.tex_tbp, d.frame_fbp << 5))
-					g_passBlur = true;
 				LogDraw(d, "reads-picture");
 				return;
 			}
@@ -943,23 +1153,20 @@ namespace pcsx2gs::stereo
 				{
 					g_stats.draws_flat++;
 					LogDraw(d, "full-screen");
-					// The clear (black, alpha 0, no blending): opaque in the eyes. The game's fog pass paints teal by the
-					// frame's alpha at the end of the field, so whatever the world doesn't cover (all of it on the PS2,
-					// not in an eye) would come out teal; with alpha 0x80 it stays black.
-					if (mode != Identity && !d.abe)
-					{
-						bool black = true;
-						for (uint32_t i = 0; i < d.nverts && black; i++)
-							black = (d.verts[i].RGBAQ.U32[0] & 0xFFFFFFFFu) == 0;
-						if (black)
-							for (uint32_t i = 0; i < d.nverts; i++)
-								d.verts[i].RGBAQ.A = 0x80;
-					}
+					// A target's clear (its first draw this pass, no blending, alpha 0): opaque black in the eyes. On the PS2
+					// the world or a full-screen picture covers every pixel after it; in an eye it doesn't (outside the
+					// game camera's view, round a menu on the HUD plane, round the cinema screen), and those pixels
+					// showed the clear's colour: the fog teal in the stages. Black, alpha 0x80, is what the eye shows
+					// there. The game's own fades blend (or come later in the pass) and are left alone.
+					bool clear = mode != Identity && !d.abe && FirstDrawInto(d.frame_fbp);
+					for (uint32_t i = 0; i < d.nverts && clear; i++)
+						clear = d.verts[i].RGBAQ.A == 0;
+					if (clear)
+						for (uint32_t i = 0; i < d.nverts; i++)
+							d.verts[i].RGBAQ.U32[0] = 0x80000000u;
 					return;
 				}
 			}
-			if (full && g_passBlur && !g_passBackdrop && g_passWorld == 0 && PauseWorldOn())
-				FrozenWorld(d);
 			g_stats.draws_hud++;
 			LogDraw(d, "hud");
 			const double D = std::clamp<double>(set.hud_distance, 0.3, 10.0);
@@ -967,6 +1174,21 @@ namespace pcsx2gs::stereo
 			for (uint32_t i = 0; i < d.nverts; i++)
 			{
 				GSVertex& v = d.verts[i];
+				if (g_fieldCinema) // the cutscene's 2D (letterbox, subtitles, fades drawn small) on the cinema screen
+				{
+					if (!d.clip)
+						CinemaClip(d, hw, hh, 0.0, pcx, pcy);
+					double X, Y, ez;
+					if (!CinemaPoint(v.XYZ.X / 16.0 - pcx, v.XYZ.Y / 16.0 - pcy, hw, 0.0, pcx, pcy, hh, X, Y, ez))
+					{
+						bad[i] = 1;
+						anyBad = true;
+						continue;
+					}
+					v.XYZ.X = static_cast<u16>(std::lround(X * 16.0));
+					v.XYZ.Y = static_cast<u16>(std::lround(Y * 16.0));
+					continue;
+				}
 				// On a plane D ahead in the leveled frame (upright in front of the head, not tilted with the camera).
 				const double ph[3] = {(v.XYZ.X / 16.0 - cam.cx) * D / cam.fx, (v.XYZ.Y / 16.0 - cam.cy) * D / cam.fy, D};
 				double pc[3];
@@ -1026,6 +1248,13 @@ namespace pcsx2gs::stereo
 				std::lock_guard<std::mutex> slock(g_statsMutex);
 				g_stats.camera_mid_field++;
 			}
+		}
+		if (g_drawLog && g_snapSerial == g_serial.load(std::memory_order_relaxed) && g_snapIndex)
+		{
+			std::fprintf(stderr, "[vr-snap] field %u #%03u: the field's end\n", g_snapSerial, g_snapIndex);
+			SnapTarget(0xE00, 8, "scene");
+			SnapTarget(0, 8, "disp");
+			g_snapIndex = 0;
 		}
 		const bool endOk = g_gs_renderer->KamiteSaveState(g_end);
 		uint32_t leftWorldField = 0;
@@ -1088,8 +1317,7 @@ namespace pcsx2gs::stereo
 			auto it = g_store[e].find(Key(disp << 5, GSTextureCache::RenderTarget));
 			g_eyeTex[e] = it != g_store[e].end() ? it->second : nullptr;
 		}
-		if (g_mode.load(std::memory_order_relaxed) == Full && PauseWorldOn() && leftWorldField >= 20 && g_eyeTex[0] && g_eyeTex[1])
-			KeepWorld();
+		g_lastFieldWorld = leftWorldField;
 		DumpEyes();
 		g_drawLog = false;
 		bool watchPrint = false;
