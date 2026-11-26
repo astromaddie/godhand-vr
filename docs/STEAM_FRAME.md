@@ -205,6 +205,30 @@ setting for that shortcut before trusting `frame.sh pad` there.
   so I didn't touch it from the Frame side. In Steam on the Frame: `GodHandFrameVR`, Properties, Controller, Steam
   Input on (Default).
 
+### Round 5 (2026-11-26): no teal, and the cutscene cinema
+
+- The teal beside the life gauge wasn't the HUD. It was the port's own see-through oval (`PS_SEE_THROUGH`, walls
+  between the camera and Gene dissolve in a checkerboard). It works out where each pixel is in the world from the flat
+  camera's screen and inverse matrix, which is wrong in a re-projected eye, so it punched a checkerboard oval into the
+  ground in front of Gene and the field's teal clear showed through. Found by reading the scene's colour and depth at
+  one pixel before every draw (`PS2X_VR_PROBE`): the ground draw covered it, the depth was free, the texture's alpha
+  was all 0x80, and it still didn't write every other pixel. It's off in Full and ipd modes now, kept in identity.
+- Every field opens by clearing the scene to the fog teal. Whatever an eye sees that the game didn't draw (round a menu
+  on the HUD plane, outside a cutscene camera's view, round the cinema) showed that teal. That clear is opaque black
+  in the eyes now. Title, pause menu and fight dumps have no teal left.
+- The pause menu is an 8-bit full-frame picture the game uploads to 0x3800 every field (the panel over brick), on the
+  HUD plane over black now. It's the whole flat screen, so nothing of the game's is lost. The frozen-world paste from
+  round 4 is gone.
+- The Continue screen's tilted card is the same thing as the cutscenes': a non-player camera's narrow view seen from
+  the eye, teal round it. With the opaque clear it's on black. I didn't get to a death this round to dump it.
+- Cutscenes go on a cinema screen (3 m ahead, 3.6 m wide) from the game's EVENT and MOVIE flags, in stereo from the
+  game's own camera with the eyes 64 mm apart. The flag clears a field before the last cutscene picture, so the cinema
+  holds 8 fields after it. Details in `docs/VR_ARCHITECTURE.md`. GHR.ini `[VR] cutscenes = cinema|immersive`.
+- The fight with eyes paced at 90 Hz, 65 s of it: game 30.0 FPS (30 at the lowest second), 60.0 fields (60), speed
+  100.0% (100). Eye thread 85.4 to 86.4 frames a second, 0 missed, 0.06 to 0.07 ms of CPU a frame. PCSX2's GPU 5.0 to
+  7.2 ms a present, the replay 3.0 ms a field, 0 skipped fields. Per thread (top -H, 20 s): GameThread 42%, GSThread
+  31%, GameThread 30%, VUThread 19%, GIFThread 5%, VREyes 1%.
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws

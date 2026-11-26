@@ -1701,9 +1701,6 @@ public:
 
 	virtual void CopyRect(GSTexture* sTex, GSTexture* dTex, const GSVector4i& r, u32 destX, u32 destY) = 0;
 
-	// pcsx2gs (Kamite): VR stereo dims the frozen world behind the pause menu with the shade boost pass.
-	void KamiteShadeBoost(GSTexture* sTex, GSTexture* dTex, const float params[4]) { DoShadeBoost(sTex, dTex, params); }
-
 	// StretchRect - all options
 	void StretchRect(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect, ShaderConvertSelector shader, Filter filter);
 	void StretchRect(GSTexture* sTex, GSTexture* dTex, const GSVector4& dRect, ShaderConvertSelector shader, Filter filter);

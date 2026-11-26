@@ -56,6 +56,7 @@
 #include "runtime/ps2_async_vif.h"
 #include "runtime/ps2_display_options.h"
 #include "runtime/ps2_save_state.h"
+#include "runtime/gs/gs_pcsx2_backend.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1777,6 +1778,14 @@ namespace kamite
                 uint32_t sta = 0;
                 std::memcpy(&sta, &ram8(rdram, game::GameWork::address(game::GameWork::kFlags5E4)), sizeof(sta));
                 const bool cutscene = (sta & game::Sta::kEvent) != 0u;
+                // VR: the GS puts cutscenes and movies on the cinema screen (docs/VR_ARCHITECTURE.md), told on each change.
+                {
+                    static const bool vr = []() { const char *v = std::getenv("PS2X_VR_STEREO"); return v && *v && std::strcmp(v, "0") != 0; }();
+                    static int sent = -1;
+                    const int scene = (sta & (game::Sta::kEvent | game::Sta::kMovie)) != 0u ? 1 : 0;
+                    if (vr && scene != sent && GSPcsx2Backend::SetOption("vr_scene", scene ? "1" : "0"))
+                        sent = scene;
+                }
                 const bool want = g_fps60User && !cutscene;
                 if (want != g_fps60)
                     setFps60(want, cutscene ? " (cutscene: the game's own 30 FPS wait)" : (g_fps60User ? " (cutscene over)" : ""));
