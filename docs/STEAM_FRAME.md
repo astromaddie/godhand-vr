@@ -289,6 +289,27 @@ setting for that shortcut before trusting `frame.sh pad` there.
   VUThread 15%, GIFThread 4%, VREyes 1%. The stage load before it dips to about 72% for a few seconds while shaders
   compile on a fresh install; round 3's runs had that too.
 
+### Round 8 (2026-11-26): the controllers as a normal gamepad
+
+- The Frame's controllers now reach the game through OpenXR actions on the Frame profile, in GHR's own pad layout, as
+  SDL-0. No Steam Input setting is needed. The table and how it works are in `docs/VR_ARCHITECTURE.md`, "Controls".
+- From a Steam launch of `GodHandFrameVR` (run p1): `suggest /interaction_profiles/valve/frame_controller_valve (20
+  bindings, with the stick clicks): XR_SUCCESS`, `controller actions attached`. The active profile was `none` on both
+  hands at first, then `/interaction_profiles/valve/frame_controller_valve` on both once the headset was in use.
+  Steam Input's own pad still showed up in SDL as `Steam Frame Controllers`; the OpenXR pad merges into the same slot.
+- The run fed scripted action values (`PS2X_VR_PAD_SCRIPT`) and also got real presses from the controllers: left stick
+  sweeps, A, B, X, Y and Menu that no script sent. Both went through the same snapshot. Together they took the game
+  from the title into Stage 1 (room r100 loaded), through the fight to Lv 2, the pause menu and back, and the View hold
+  recentred (`[vr] recentre: View held for 1 s`). The two kinds of input are mixed in that log, so I can't say which
+  presses moved which menu.
+- That View hold also quick-saved a state on release, because GHR's Select command saves on release by default. A
+  hold that recentres doesn't save any more; a tap still does.
+- The eye thread with the actions synced every frame: 0.40 to 0.47 ms of CPU a frame, 71 to 72 frames a second at
+  72 Hz, 0 to 9 missed per 10 s. I don't have a run at 72 Hz from before the actions to compare against.
+- `tools/steam_frame/check_xr_bindings.py` checks the suggested paths against the Frame profile's components (from
+  SteamVR's own path table for it). A path moved to the wrong hand and a duplicated localized name both fail it.
+- The changed runtime and GS files also build for x86-64 Linux (checked with zig, object only).
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws

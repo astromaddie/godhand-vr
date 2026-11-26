@@ -15,6 +15,8 @@
 //   time (those poses go to the next field's reconstruction and to the game camera's steering), and ends every frame
 //   with the latest eye pictures. Between game fields that's the same pictures with the same poses, and the compositor
 //   reprojects them to the head.
+// - The controllers: OpenXR actions on the Frame profile in GHR's pad layout, synced by the eye thread each frame into
+//   a snapshot the game's input thread takes as SDL-0 (TakePad, pcsx2gs_vr_pad), with the game's motors on the haptics.
 // - Diagnostics (environment, one-shot diag.env): PS2X_VR_FORCE_RENDER=1 draws in standby from a synthetic head
 //   (PS2X_VR_DIAG_YAW / PS2X_VR_DIAG_PITCH degrees, PS2X_VR_DIAG_SWING=<degrees>:<seconds> swings the yaw) and keeps the
 //   game running; PS2X_VR_XR=0 keeps the headset off.

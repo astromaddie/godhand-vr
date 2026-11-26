@@ -581,6 +581,7 @@ namespace ps2_host_input
             bool startUsed = false; // SaveLoad: Start went down during the hold (that hold loaded)
         };
         std::array<ExtraHold, extra::Count> g_extraHold{}; // window thread
+        bool g_vrRecentred = false; // window thread: this Select hold recentred the headset (vrControl), so it saves nothing
         bool g_extraStartWas = false;              // window thread: the controller's Start at the last sample
         bool g_hideStart = false;                  // window thread: the Start of a SaveLoad chord, hidden until released
         std::atomic<bool> g_extraHeld{false};      // extra::setHeld: the commands are held (pause menu, title)
@@ -1094,10 +1095,13 @@ namespace ps2_host_input
                 }
                 if (!down && hold.down)
                 {
-                    if (command == extra::Command::SaveLoad && !hold.startUsed && !held)
+                    const bool recentred = b == extra::Select && g_vrRecentred;
+                    if (command == extra::Command::SaveLoad && !hold.startUsed && !held && !recentred)
                         g_extraFired.push_back(extra::Command::QuickSave);
                     hold = ExtraHold{};
                 }
+                if (b == extra::Select && !down)
+                    g_vrRecentred = false;
             }
         }
 
@@ -2456,7 +2460,8 @@ namespace ps2_host_input
         const int hold = GSPcsx2Backend::VrControl(recentre ? 1 : 0);
         if (recentre)
         {
-            std::cerr << "[vr] recentre: View held for 1 s" << std::endl;
+            std::cerr << "[vr] recentre: View held for 1 s (its release won't quick-save)" << std::endl;
+            g_vrRecentred = true;
             g_vrBuzzDevice = backDevice;
             g_vrBuzzUntil = now + std::chrono::milliseconds(80);
         }
