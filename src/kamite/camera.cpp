@@ -44,6 +44,7 @@
 #include "runtime/gs/gs_pcsx2_backend.h"
 #include "runtime/ps2_game_menu.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -118,7 +119,12 @@ namespace kamite
         uint32_t g_vrSteered = 0;
         float g_vrSteerYaw = 0.0f, g_vrSteerPitch = 0.0f;
         uint32_t g_vrHeld = 0; // another camera updated on the player camera's inputs now (round 9, cameraUpdateSteady)
-        bool g_vrHolding = false; // a game camera is held on the player's view (the see-through oval stays on)
+        bool g_vrHolding = false; // a game camera is held on the player's view
+        bool vrHoldTraceOn()
+        {
+            static const bool on = [] { const char *v = std::getenv("PS2X_VR_HOLD_TRACE"); return v && *v && std::strcmp(v, "0") != 0; }();
+            return on;
+        }
 
         float fovFactor() { return vrFov() > 0.0f ? 1.0f : g_fovPercent.load(std::memory_order_relaxed) / 100.0f; }
         float fightFactor() { return vrFov() > 0.0f ? 1.0f : g_fightPercent.load(std::memory_order_relaxed) / 100.0f; }
@@ -489,6 +495,77 @@ namespace kamite
             return left != count;
         }
 
+        // Where a segment first crosses an active collision polygon: the fraction 0..1 along it (1 if it's clear).
+        float segmentFirstHit(const uint8_t *rdram, const float *from, const float *to)
+        {
+            const uint32_t header = rdWord(rdram, kCollScroll);
+            const uint32_t verts = rdWord(rdram, kCollScroll + 0x0Cu), polys = rdWord(rdram, kCollScroll + 0x14u);
+            if (!inGuestRam(header, 0x30u) || !inGuestRam(verts, 0x0Cu))
+                return 1.0f;
+            const uint32_t polyCount = rdHalf(rdram, header + 0x28u);
+            if (polyCount == 0u || !inGuestRam(polys, polyCount * 0x14u))
+                return 1.0f;
+            const float d[3] = {to[0] - from[0], to[1] - from[1], to[2] - from[2]};
+            float lo[3], hi[3];
+            for (int k = 0; k < 3; ++k)
+            {
+                lo[k] = std::fmin(from[k], to[k]);
+                hi[k] = std::fmax(from[k], to[k]);
+            }
+            float best = 1.0f;
+            const auto hitT = [&](const float *a, const float *b, const float *c) {
+                const float e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, e2[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+                const float pv[3] = {d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0]};
+                const float det = e1[0] * pv[0] + e1[1] * pv[1] + e1[2] * pv[2];
+                if (std::fabs(det) < 1e-9f)
+                    return;
+                const float inv = 1.0f / det;
+                const float tv[3] = {from[0] - a[0], from[1] - a[1], from[2] - a[2]};
+                const float u = (tv[0] * pv[0] + tv[1] * pv[1] + tv[2] * pv[2]) * inv;
+                if (u < 0.0f || u > 1.0f)
+                    return;
+                const float qv[3] = {tv[1] * e1[2] - tv[2] * e1[1], tv[2] * e1[0] - tv[0] * e1[2], tv[0] * e1[1] - tv[1] * e1[0]};
+                const float v = (d[0] * qv[0] + d[1] * qv[1] + d[2] * qv[2]) * inv;
+                if (v < 0.0f || u + v > 1.0f)
+                    return;
+                const float t = (e2[0] * qv[0] + e2[1] * qv[1] + e2[2] * qv[2]) * inv;
+                if (t > 0.0f && t < best)
+                    best = t;
+            };
+            for (uint32_t p = 0; p < polyCount; ++p)
+            {
+                const uint32_t rec = polys + p * 0x14u;
+                uint32_t flags = 0;
+                std::memcpy(&flags, rdram + rec + 0x10u, 4);
+                if (flags & 2u)
+                    continue;
+                const int corners = (flags & 1u) ? 4 : 3;
+                float v[4][3];
+                float plo[3] = {1e30f, 1e30f, 1e30f}, phi[3] = {-1e30f, -1e30f, -1e30f};
+                bool ok = true;
+                for (int c = 0; c < corners && ok; ++c)
+                {
+                    const uint32_t at = verts + rdHalf(rdram, rec + 2u * c) * 0x0Cu;
+                    ok = inGuestRam(at, 12u);
+                    if (!ok)
+                        break;
+                    std::memcpy(v[c], rdram + at, 12);
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        ok = ok && std::isfinite(v[c][k]);
+                        plo[k] = std::fmin(plo[k], v[c][k]);
+                        phi[k] = std::fmax(phi[k], v[c][k]);
+                    }
+                }
+                if (!ok || plo[0] > hi[0] || phi[0] < lo[0] || plo[1] > hi[1] || phi[1] < lo[1] || plo[2] > hi[2] || phi[2] < lo[2])
+                    continue;
+                hitT(v[0], v[1], v[2]);
+                if (corners == 4)
+                    hitT(v[0], v[2], v[3]);
+            }
+            return best;
+        }
+
         void seeThroughOff()
         {
             if (g_seeSent)
@@ -595,7 +672,7 @@ namespace kamite
                 return v && *v && std::strcmp(v, "0") != 0;
             }();
             if (s_vr && camera >= 0x100000u && camera < PS2_RDRAM_SIZE - 0x1000u &&
-                (camera == g_playerCamera.load(std::memory_order_relaxed) ||
+                (camera == g_playerCamera.load(std::memory_order_relaxed) || (camera & PS2_RAM_MASK) == g_vrHeld ||
                  steadyMs() - g_playerCameraMs.load(std::memory_order_relaxed) > 100))
             {
                 float vm[16];
@@ -608,15 +685,23 @@ namespace kamite
                 std::snprintf(text + at, sizeof(text) - at, "%.9g %.9g %d", steered ? g_vrSteerYaw : 0.0f, steered ? g_vrSteerPitch : 0.0f,
                               (camera & PS2_RAM_MASK) == g_vrHeld ? 2 : camera == g_playerCamera.load(std::memory_order_relaxed) ? 1 : 0);
                 GSPcsx2Backend::SetOption("vr_camera", text);
+                if (g_vrHolding && vrHoldTraceOn())
+                    std::fprintf(stderr, "[vr-hold] vr_camera from %X (held %X) at %lld\n", camera, g_vrHeld, static_cast<long long>(steadyMs() % 100000));
             }
-            // A game camera held on the player's view (round 9) keeps the oval: the walls between that view and Gene
-            // dissolve as in play. Without it a grab behind a wall hid Gene (run b6).
+            // A game camera held on the player's view (round 10) has no oval: the hold's eye is clear of the walls already
+            // (vrHoldView) or is the game's own (the scenario's shots), and with the oval on, things just below and in
+            // front of the eye dissolved into a band across the lower half of the eye (round 9's runs, round 10's a4, a5).
             const bool held = (camera & PS2_RAM_MASK) == g_vrHeld && g_vrHeld != 0;
-            if (camera != g_playerCamera.load(std::memory_order_relaxed) && !held)
+            if (held)
+            {
+                seeThroughOff();
+                return;
+            }
+            if (camera != g_playerCamera.load(std::memory_order_relaxed))
                 return;
             const auto valid = [](uint32_t p) { return p >= 0x100000u && p < PS2_RDRAM_SIZE - 0x1000u; };
             if (!g_seeThrough.load(std::memory_order_relaxed) || !valid(camera) ||
-                (!held && steadyMs() - g_playerCameraMs.load(std::memory_order_relaxed) > 100))
+                steadyMs() - g_playerCameraMs.load(std::memory_order_relaxed) > 100)
             {
                 seeThroughOff();
                 return;
@@ -1096,11 +1181,12 @@ namespace kamite
             return true;
         }
 
-        // VR, round 9 (game_cameras = player, the default): the game's own camera moves during play (grabs, suplexes,
+        // VR, rounds 9 and 10 (game_cameras = player, the default): the game's own camera moves during play (grabs, suplexes,
         // finishers, the roulette, Gene's death) keep the player's view. When another camera than the player's is
         // updated while a stage plays (no cutscene, movie or title), its update is run on the player camera's inputs:
-        // the base matrix (+0x180), look point (+0x200), eye (+0x210) and up (+0x240) as the player camera last left
-        // them, moved across the floor with Gene since then, the VR fov, no shake, and the head's turn (vrSteerLook).
+        // the base matrix (+0x180) and up (+0x240) as the player camera last left them, the look point (+0x200) and eye
+        // (+0x210) vrHoldView picks (round 10: framed on the fight and clear of the walls), the VR fov, no shake, and the
+        // head's turn (vrSteerLook).
         // So the matrix, the frustum and the culling the game builds this frame are the player's view, the move plays
         // in front of you in the world, and the GS gets it as the player's camera (no cinema). The other camera's own
         // inputs go back after the update, so its logic carries on as the game's. Before, such cameras went on the
@@ -1108,7 +1194,6 @@ namespace kamite
         // calcViewMatrix (0x138648) reads +0x180, +0x200, +0x210, +0x240; cCamera_update +0x250 and the shake
         // channels +0x254..+0x27C. Everything below +0x180 (and +0x100..+0x17F) is what it writes.
         uint32_t g_vrPlayerRoom = 0xFFFFFFFFu; // the room the player camera last updated in
-        bool g_vrHoldLogged = false;
         float g_vrHoldGene[3] = {};    // Gene where the hold started
         bool vrHoldOn()
         {
@@ -1158,12 +1243,235 @@ namespace kamite
             return genePosition(rdram, gene);
         }
 
+        // PS2X_VR_HOLD_TRACE=1 (diagnostic): during a hold, every 10th update (and the first) logs the game camera's own
+        // eye and look, Gene, the nearest enemies, the held eye and look, whether the held eye's line to its look point
+        // crosses the stage's collision, and where Gene and the nearest enemy sit in the held view (yaw and pitch from the
+        // view's level forward, degrees; distance in metres).
+        struct NearEnemy
+        {
+            float pos[3];
+            float dist;
+            int hp;
+            uint32_t obj;
+        };
+        // The living or dying enemies (kind 0x200..0x27F) nearest a point on the floor, nearest first; how many.
+        int nearestEnemies(const uint8_t *rdram, const float *at, NearEnemy *out, int most)
+        {
+            NearEnemy all[24];
+            int n = 0;
+            uint32_t slot = rdWord(rdram, kEmListHead);
+            for (int guard = 0; guard < 64 && inGuestRam(slot, 16u) && n < 24; ++guard)
+            {
+                const uint32_t em = rdWord(rdram, slot + 8u);
+                slot = rdWord(rdram, slot + 4u);
+                if (!inGuestRam(em, 0x1800u))
+                    continue;
+                const uint16_t kind = rdHalf(rdram, em + 0x2FEu);
+                uint32_t flags = 0;
+                std::memcpy(&flags, rdram + em + 0x250u, 4);
+                const uint32_t ep = rdWord(rdram, em + 0xF0u);
+                if (kind < 0x200u || kind >= 0x280u || static_cast<int32_t>(flags) < 0 || !inGuestRam(ep, 12u))
+                    continue;
+                NearEnemy &e = all[n];
+                std::memcpy(e.pos, rdram + ep, 12);
+                if (!std::isfinite(e.pos[0] + e.pos[1] + e.pos[2]))
+                    continue;
+                int16_t hp = 0;
+                std::memcpy(&hp, rdram + em + 0x54Au, 2);
+                e.hp = hp;
+                e.obj = em;
+                e.dist = std::hypot(e.pos[0] - at[0], e.pos[2] - at[2]);
+                ++n;
+            }
+            std::sort(all, all + n, [](const NearEnemy &a, const NearEnemy &b) { return a.dist < b.dist; });
+            n = std::min(n, most);
+            std::copy(all, all + n, out);
+            return n;
+        }
+        // Yaw and pitch (degrees) of p from a level view at eye looking toward look across the floor, and its distance.
+        void viewAngles(const float *eye, const float *look, const float *p, float out[3])
+        {
+            const float fx = look[0] - eye[0], fz = look[2] - eye[2], fl = std::hypot(fx, fz);
+            const float dx = p[0] - eye[0], dy = p[1] - eye[1], dz = p[2] - eye[2], dl = std::hypot(dx, dz);
+            if (!(fl > 1e-4f))
+            {
+                out[0] = out[1] = out[2] = 0.0f;
+                return;
+            }
+            const float along = (dx * fx + dz * fz) / fl, across = (dx * fz - dz * fx) / fl;
+            out[0] = std::atan2(across, along) / kDegToRad;
+            out[1] = std::atan2(dy, dl) / kDegToRad;
+            out[2] = std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+        bool segmentBlocked(const uint8_t *rdram, const float *from, const float *to)
+        {
+            Segment sg;
+            for (int i = 0; i < 3; ++i)
+            {
+                sg.a[i] = from[i];
+                sg.d[i] = to[i] - from[i];
+            }
+            bool hit = false;
+            return sightBlocked(rdram, &sg, 1, &hit);
+        }
+        uint32_t g_vrHoldUpdates = 0;
+        void vrHoldTraceLine(const uint8_t *rdram, uint32_t camera, const float *ownEye, const float *ownLook, const float *gene,
+                             const float *heldEye, const float *heldLook, bool fresh)
+        {
+            NearEnemy em[3];
+            const int n = nearestEnemies(rdram, gene, em, 3);
+            const float mid[3] = {gene[0], gene[1] + 0.95f, gene[2]};
+            float ga[3], ea[3] = {}, oa[3];
+            viewAngles(heldEye, heldLook, mid, ga);
+            if (n > 0)
+            {
+                const float emid[3] = {em[0].pos[0], em[0].pos[1] + 0.95f, em[0].pos[2]};
+                viewAngles(heldEye, heldLook, emid, ea);
+            }
+            viewAngles(ownEye, ownLook, mid, oa);
+            std::fprintf(stderr,
+                         "[vr-hold] cam %X upd %u fresh %d own eye %.2f %.2f %.2f look %.2f %.2f %.2f (gene in own %.0f %.0f %.1fm) gene %.2f %.2f %.2f"
+                         " held eye %.2f %.2f %.2f look %.2f %.2f %.2f blocked %d | gene %.0f %.0f %.1fm",
+                         camera, g_vrHoldUpdates, fresh ? 1 : 0, ownEye[0], ownEye[1], ownEye[2], ownLook[0], ownLook[1], ownLook[2], oa[0], oa[1], oa[2],
+                         gene[0], gene[1], gene[2], heldEye[0], heldEye[1], heldEye[2], heldLook[0], heldLook[1], heldLook[2],
+                         segmentBlocked(rdram, heldLook, heldEye) ? 1 : 0, ga[0], ga[1], ga[2]);
+            if (n > 0)
+                std::fprintf(stderr, " em %.0f %.0f %.1fm", ea[0], ea[1], ea[2]);
+            // Gene's and the nearest enemy's model matrices (+0x80, translation at +0xB0): where they're drawn.
+            {
+                uint32_t player = 0;
+                std::memcpy(&player, rdram + kPlayerPointer, sizeof(player));
+                player &= PS2_RAM_MASK;
+                if (inGuestRam(player, 0x100u))
+                {
+                    const float m[3] = {loadFloat(rdram, player + 0xB0u), loadFloat(rdram, player + 0xB4u), loadFloat(rdram, player + 0xB8u)};
+                    float a[3];
+                    viewAngles(heldEye, heldLook, m, a);
+                    std::fprintf(stderr, " | gene drawn %.2f %.2f %.2f (%.0f %.0f %.1fm)", m[0], m[1], m[2], a[0], a[1], a[2]);
+                }
+                if (n > 0)
+                {
+                    const float m[3] = {loadFloat(rdram, em[0].obj + 0xB0u), loadFloat(rdram, em[0].obj + 0xB4u), loadFloat(rdram, em[0].obj + 0xB8u)};
+                    std::fprintf(stderr, " em drawn %.2f %.2f %.2f", m[0], m[1], m[2]);
+                }
+            }
+            for (int i = 0; i < n; ++i)
+                std::fprintf(stderr, " [%X %.2f %.2f %.2f hp %d %.1fm]", em[i].obj, em[i].pos[0], em[i].pos[1], em[i].pos[2], em[i].hp, em[i].dist);
+            std::fprintf(stderr, "\n");
+        }
+
+        // The held view's state: set on the hold's first update, eased after it.
+        struct HoldView
+        {
+            bool set = false;
+            float dir[2] = {};    // floor direction from the middle to the eye
+            float rise = 0.0f;    // eye height over the middle
+            float want = 4.0f;    // floor distance wanted before the walls
+            float dist = 4.0f;    // floor distance now (eased)
+            float centre[3] = {}; // the middle looked at (eased)
+            uint32_t partner = 0; // the enemy Gene is fighting when the hold began (0: none)
+        } g_hv;
+
+        // The fight's middle on the floor: Gene, or halfway to the enemy he's fighting while it's within 6 m of him.
+        void holdMiddle(const uint8_t *rdram, const float *gene, float out[3], float *partnerAcross)
+        {
+            out[0] = gene[0];
+            out[1] = gene[1];
+            out[2] = gene[2];
+            *partnerAcross = 0.0f;
+            if (g_hv.partner == 0)
+                return;
+            const uint32_t ep = rdWord(rdram, g_hv.partner + 0xF0u);
+            if (!inGuestRam(ep, 12u))
+                return;
+            float e[3];
+            std::memcpy(e, rdram + ep, sizeof(e));
+            const float dx = e[0] - gene[0], dz = e[2] - gene[2];
+            if (!std::isfinite(dx + dz) || dx * dx + dz * dz > 36.0f)
+                return;
+            out[0] = gene[0] + 0.5f * dx;
+            out[2] = gene[2] + 0.5f * dz;
+            *partnerAcross = std::fabs(dx * g_hv.dir[1] - dz * g_hv.dir[0]); // their spread across the view
+        }
+
+        // The eye a little in front of the first wall on the line from the middle to where it wants to be.
+        void holdClear(const uint8_t *rdram, const float *aim, float dist, float out[3], float *clear)
+        {
+            const float want[3] = {aim[0] + g_hv.dir[0] * dist, aim[1] + g_hv.rise, aim[2] + g_hv.dir[1] * dist};
+            const float t = segmentFirstHit(rdram, aim, want);
+            const float len = std::sqrt(dist * dist + g_hv.rise * g_hv.rise);
+            // 0.4 m short of the wall, and never nearer the middle than 1.2 m across the floor.
+            const float k = t >= 1.0f ? 1.0f : std::fmax(t - 0.4f / len, 1.2f / std::fmax(dist, 1.2f));
+            *clear = t >= 1.0f ? dist : dist * k;
+            for (int i = 0; i < 3; ++i)
+                out[i] = aim[i] + (want[i] - aim[i]) * k;
+        }
+
+        // The held camera's eye and look point for this update; false if the player camera gives no heading.
+        // The scenario's scripted camera (cScenario_startCamMotion: cCamManager 0x463050 + 0x530, a keyframed path in
+        // the world): in Stage 1's fight it shows an enemy walking in 20 m from Gene while he stands still. The player's
+        // view can't frame that, so the hold keeps the player camera exactly as it was (the game placed that eye clear
+        // of the walls); a made-up eye aimed at Gene sat behind a wall (round 9: open ground and a dither band).
+        constexpr uint32_t kMotCamera = 0x463580u;
+
+        bool vrHoldView(const uint8_t *rdram, uint32_t camera, const float *pcEye, const float *pcLook, const float *gene, float eye[3],
+                        float look[3])
+        {
+            if (camera == kMotCamera)
+            {
+                std::memcpy(eye, pcEye, 3 * sizeof(float));
+                std::memcpy(look, pcLook, 3 * sizeof(float));
+                if (!g_hv.set)
+                    std::fprintf(stderr, "[vr] game camera 0x%X held: the scenario's camera, on the player camera's own view\n", camera);
+                g_hv.set = true;
+                return true;
+            }
+            if (!g_hv.set)
+            {
+                const float hx = pcEye[0] - pcLook[0], hz = pcEye[2] - pcLook[2];
+                const float flat = std::sqrt(hx * hx + hz * hz);
+                if (!(flat > 0.01f) || !std::isfinite(flat + pcEye[1] - pcLook[1]))
+                    return false;
+                g_hv.dir[0] = hx / flat;
+                g_hv.dir[1] = hz / flat;
+                g_hv.rise = std::fmin(std::fmax(pcEye[1] - pcLook[1], 0.3f), 2.5f);
+                g_hv.want = std::fmin(std::fmax(flat, 2.5f), 6.0f);
+                NearEnemy em[1];
+                g_hv.partner = nearestEnemies(rdram, gene, em, 1) == 1 && em[0].dist < 3.0f ? em[0].obj : 0;
+            }
+            float mid[3], across = 0.0f;
+            holdMiddle(rdram, gene, mid, &across);
+            mid[1] = g_vrHoldGene[1] + 0.95f;
+            // Both fighters inside 30 degrees either side of the middle.
+            const float fit = std::fmin(std::fmax(g_hv.want, 0.87f * across + 1.0f), 6.0f);
+            if (!g_hv.set)
+                std::memcpy(g_hv.centre, mid, sizeof(mid));
+            else
+                for (int i = 0; i < 3; ++i)
+                    g_hv.centre[i] += (mid[i] - g_hv.centre[i]) * 0.15f;
+            float at[3], clear;
+            holdClear(rdram, g_hv.centre, fit, at, &clear);
+            // In at once when a wall comes nearer (the eye never sits behind it), back out gently.
+            g_hv.dist = !g_hv.set || clear < g_hv.dist ? clear : g_hv.dist + (clear - g_hv.dist) * 0.1f;
+            for (int i = 0; i < 3; ++i)
+                eye[i] = g_hv.centre[i] + (at[i] - g_hv.centre[i]) * (clear > 1e-3f ? g_hv.dist / clear : 1.0f);
+            std::memcpy(look, g_hv.centre, sizeof(g_hv.centre));
+            if (!g_hv.set)
+                std::fprintf(stderr, "[vr] game camera 0x%X held: the player camera %.2f m back across the floor; held at %.2f m (fit %.2f, clear %.2f), %s\n",
+                             camera, std::hypot(pcEye[0] - pcLook[0], pcEye[2] - pcLook[2]), g_hv.dist, fit, clear,
+                             g_hv.partner ? "framing Gene and his enemy" : "framing Gene");
+            g_hv.set = true;
+            return true;
+        }
+
         void cameraUpdateSteady(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t camera = GPR_U32(ctx, 4) & PS2_RAM_MASK;
             const uint32_t playerCamera = g_playerCamera.load(std::memory_order_relaxed) & PS2_RAM_MASK;
             if (camera != 0 && camera == playerCamera)
                 g_vrPlayerRoom = currentRoom(rdram);
+            if (g_vrHolding && vrHoldTraceOn() && camera != 0)
+                std::fprintf(stderr, "[vr-hold] update %X (player %X) at %lld\n", camera, playerCamera, static_cast<long long>(steadyMs() % 100000));
             if (vrHoldWanted(rdram, camera, playerCamera))
             {
                 float gene[3];
@@ -1174,40 +1482,33 @@ namespace kamite
                     std::memcpy(g_vrHoldGene, gene, sizeof(gene));
                     if (!g_vrHolding)
                     {
+                        g_vrHoldUpdates = 0;
+                        g_hv.set = false;
                         std::fprintf(stderr, "[vr] game camera 0x%X: held on the player's view (room %X)\n", camera, currentRoom(rdram));
-                        g_vrHoldLogged = false;
                     }
                     g_vrHolding = true;
                 }
                 uint8_t saved[0x100];
                 std::memcpy(saved, rdram + camera + 0x180u, sizeof(saved));
+                float ownEye[3], ownLook[3];
+                std::memcpy(ownLook, saved + 0x80u, sizeof(ownLook));
+                std::memcpy(ownEye, saved + 0x90u, sizeof(ownEye));
                 std::memcpy(rdram + camera + 0x180u, rdram + playerCamera + 0x180u, 0x40u); // base matrix
                 std::memcpy(rdram + camera + 0x200u, rdram + playerCamera + 0x200u, 0x20u); // look point, eye
                 std::memcpy(rdram + camera + 0x240u, rdram + playerCamera + 0x240u, 0x10u); // up
-                // Aimed at Gene: the player camera's heading, height over its look point and floor distance (2.5 to 6 m),
-                // round his middle at the height where the hold began, so the move is in front of you and a jump or a
-                // throw doesn't bob the view. The first try kept the player camera's own look point and eye moved with
-                // Gene: in two of four held moves (Stage 1, run b5) the fighters were small or out of frame.
+                // The view (round 10): the player camera's heading and height over its look point, round the fight's
+                // middle at the height where the hold began (so a jump or a throw doesn't bob the view), far enough back
+                // to fit Gene and the enemy he's fighting, and never behind a wall: the eye comes in along its line to
+                // the middle until that line clears the stage's collision (vrHoldView).
                 {
                     float look[3], eye[3];
                     std::memcpy(look, rdram + camera + 0x200u, sizeof(look));
                     std::memcpy(eye, rdram + camera + 0x210u, sizeof(eye));
-                    const float hx = eye[0] - look[0], hz = eye[2] - look[2], rise = eye[1] - look[1];
-                    const float flat = std::sqrt(hx * hx + hz * hz);
-                    if (flat > 0.01f && std::isfinite(flat + rise))
+                    float heldEye[3], heldLook[3];
+                    if (vrHoldView(rdram, camera, eye, look, gene, heldEye, heldLook))
                     {
-                        const float dist = std::fmin(std::fmax(flat, 2.5f), 6.0f);
-                        const float aim[3] = {gene[0], g_vrHoldGene[1] + 0.95f, gene[2]};
-                        const float from[3] = {aim[0] + hx / flat * dist, aim[1] + rise, aim[2] + hz / flat * dist};
-                        if (!g_vrHoldLogged)
-                        {
-                            const float gx = eye[0] - gene[0], gz = eye[2] - gene[2];
-                            std::fprintf(stderr, "[vr] game camera held: the player camera's eye %.2f m from its look point across the floor, %.2f m from Gene; held at %.2f m\n",
-                                         flat, std::sqrt(gx * gx + gz * gz), dist);
-                            g_vrHoldLogged = true;
-                        }
-                        std::memcpy(rdram + camera + 0x200u, aim, sizeof(aim));
-                        std::memcpy(rdram + camera + 0x210u, from, sizeof(from));
+                        std::memcpy(rdram + camera + 0x200u, heldLook, sizeof(heldLook));
+                        std::memcpy(rdram + camera + 0x210u, heldEye, sizeof(heldEye));
                     }
                 }
                 float fov = vrFov() > 0.0f ? vrFov() : loadFloat(rdram, playerCamera + 0x250u);
@@ -1218,9 +1519,39 @@ namespace kamite
                 const bool steered = vrSteerLook(rdram, camera, savedLook);
                 if (!steered)
                     g_vrSteered = 0;
+                if (vrHoldTraceOn() && g_vrHoldUpdates++ % 10 == 0)
+                {
+                    float heldEye[3], heldLook[3];
+                    std::memcpy(heldEye, rdram + camera + 0x210u, sizeof(heldEye));
+                    std::memcpy(heldLook, rdram + camera + 0x200u, sizeof(heldLook));
+                    vrHoldTraceLine(rdram, camera, ownEye, ownLook, gene, heldEye, heldLook, fresh);
+                }
                 g_vrHeld = camera;
                 g_cameraUpdate(rdram, ctx, runtime);
                 g_vrHeld = 0;
+                if (vrHoldTraceOn() && g_vrHoldUpdates % 10 == 1)
+                {
+                    // Where the built matrix puts the eye: the point that projects to x = y = w = 0.
+                    float m[16];
+                    std::memcpy(m, rdram + camera, sizeof(m));
+                    const double a[3][4] = {{m[0], m[4], m[8], -m[12]}, {m[1], m[5], m[9], -m[13]}, {m[3], m[7], m[11], -m[15]}};
+                    const double det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+                                       a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+                    double x[3] = {};
+                    for (int c = 0; c < 3 && std::fabs(det) > 1e-12; ++c)
+                    {
+                        double b[3][3];
+                        for (int r = 0; r < 3; ++r)
+                            for (int k = 0; k < 3; ++k)
+                                b[r][k] = k == c ? a[r][3] : a[r][k];
+                        x[c] = (b[0][0] * (b[1][1] * b[2][2] - b[1][2] * b[2][1]) - b[0][1] * (b[1][0] * b[2][2] - b[1][2] * b[2][0]) +
+                                b[0][2] * (b[1][0] * b[2][1] - b[1][1] * b[2][0])) / det;
+                    }
+                    std::fprintf(stderr, "[vr-hold] matrix eye %.2f %.2f %.2f, base %.2f %.2f %.2f %.2f / %.2f %.2f %.2f %.2f\n", x[0], x[1], x[2],
+                                 loadFloat(rdram, camera + 0x180u), loadFloat(rdram, camera + 0x184u), loadFloat(rdram, camera + 0x188u),
+                                 loadFloat(rdram, camera + 0x1B0u), loadFloat(rdram, camera + 0x1B4u), loadFloat(rdram, camera + 0x1B8u),
+                                 loadFloat(rdram, camera + 0x1BCu), loadFloat(rdram, camera + 0x194u));
+                }
                 g_vrSteered = 0;
                 std::memcpy(rdram + camera + 0x180u, saved, sizeof(saved));
                 return;
