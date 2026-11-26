@@ -330,6 +330,26 @@ setting for that shortcut before trusting `frame.sh pad` there.
   skipped fields. Details and why the span changed are in `docs/VR_ARCHITECTURE.md`.
 - The changed runtime, GS and game files also build for x86-64 Linux (zig, objects only).
 
+### Round 10 (2026-11-27): held game cameras that show the move
+
+- I traced what the held cameras are. 0x463970 is the camera manager's parts camera (the roulette, punishes,
+  suplexes); its own look point is on Gene or the enemy he holds. 0x463580 is its motion camera, started only by
+  `cScenario_startCamMotion`: in Stage 1's fight it's a scripted shot of the stronger enemy walking in, 20 m from Gene.
+  That's why round 9's hold on Gene showed open ground.
+- The held view is now framed on the fight's middle (Gene and the enemy he's fighting), far enough back to fit both,
+  and its eye comes in along its line to the fight until that line clears the stage's collision. Round 9's made-up eye
+  sat behind a wall for a whole grab in run a1.
+- The scenario's shots keep the player camera's own view. Showing the shot itself needs a 20 m jump with a fade,
+  so I've left that for the user to decide.
+- No see-through oval during a hold. With it on, a fence or a boardwalk just in front of the eye dissolved into a band
+  across the lower half of the eye: up to 96% of it in my runs, 0.6 to 3.1% now (run a6, measured on the dumps).
+- The GS gets a held camera from its first update; it used to wait 100 ms, so a hold's first 3 fields were rebuilt
+  with the player camera's matrix.
+- The pad script steps on paced eye frames too, so FORCE_HZ=90 runs at the full rate with a script: 30.0 FPS,
+  60.0 fields, 100% (lowest second 29, 59, 99), 0 skipped fields, eyes at 85.5 to 86.7 a second.
+- Left: in the suplexes the two fighters drop out of the picture by the 40th field though the game puts them in
+  front of the eye. `PS2X_VR_HOLD_TRACE=1` logs the cameras, Gene, the enemies and the held eye for it.
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws
