@@ -11,6 +11,7 @@
 #include "ps2_runtime.h" // ps2xSetPatchFlag
 #include "ps2_runtime_macros.h" // GPR_U32
 #include "runtime/ee_scheduler.h"
+#include "runtime/gs/gs_pcsx2_backend.h"
 #include "runtime/ps2_cd_image.h"
 #include "runtime/ps2_pnach.h"
 
@@ -687,6 +688,17 @@ namespace kamite::menu_buttons
             const bool popUp = tutorialPopUp(), roulette = menu && rouletteOpen();
             ps2_host_input::setMenuEscStart(menu && eventOrTitle() && !subScreenUp() && !roulette && !popUp);
             ps2_host_input::extra::setHeld(pauseOrTitle());
+            // VR: a full-screen menu (the pause menu and its pages, the shops, the save screen, the title) goes where the
+            // head looks as it opens and stays there (docs/VR_ARCHITECTURE.md). Told on each change.
+            {
+                static const bool vr = []() { const char *v = std::getenv("PS2X_VR_STEREO"); return v && *v && std::strcmp(v, "0") != 0; }();
+                static int sent = -1;
+                uint16_t room = 0;
+                std::memcpy(&room, g_ram + (game::GameWork::address(game::GameWork::kRoom) & PS2_RAM_MASK), sizeof(room));
+                const int up = subScreenUp() || room == game::GameWork::kTitleRoom ? 1 : 0;
+                if (vr && up != sent && GSPcsx2Backend::SetOption("vr_menu", up ? "1" : "0"))
+                    sent = up;
+            }
             // The roulette with the keyboard and mouse (K, Nov 16): left click OK, right click cancel, the wheel steps it.
             ps2_host_input::setMenuRoulette(roulette);
             g_promptMode.store(!menu || popUp ? PromptMode::Play : roulette ? PromptMode::Roulette : PromptMode::Menu,

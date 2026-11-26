@@ -185,6 +185,15 @@ namespace pcsx2gs::stereo
 		std::atomic<bool> g_cutsceneWanted{false};
 		bool g_fieldCinema = false;
 		int g_fieldScene = Gameplay; // Scene: the cinema's hold shows as CinemaEnding
+		// Full-screen menus (SetMenu): the HUD plane turned to the head's yaw and moved to the head's place as the menu
+		// opened, in the leveled frame (game axes: x right, y down, z forward), then held while it's up.
+		std::atomic<bool> g_menuWanted{false};
+		std::atomic<uint32_t> g_recentres{0};
+		bool g_fieldMenu = false;
+		struct Anchor
+		{
+			double yaw = 0, pos[3] = {};
+		} g_head, g_menu; // g_head: this field's head (PrepareEyes); g_menu: where the open menu sits
 		// The projection of this pass's last world draw (the GS frame's centre and half size, primitive coordinates),
 		// for the eye's see-through oval.
 		struct Proj
@@ -288,6 +297,14 @@ namespace pcsx2gs::stereo
 				for (int e = 0; e < 2; e++)
 					for (int k = 0; k < 3; k++)
 						eyes[e].position[k] = (c[k] * ht + (eyes[e].position[k] - c[k])) / ws;
+				// The head for a menu's anchor, in leveled game axes (C = diag(1, -1, -1)): its centre, and the yaw of its
+				// forward (-z in OpenXR) about up.
+				double R[9];
+				QuatMatrix(eyes[0].orientation, R);
+				g_head.yaw = std::atan2(-R[2], R[8]);
+				g_head.pos[0] = 0.5 * (eyes[0].position[0] + eyes[1].position[0]);
+				g_head.pos[1] = -0.5 * (eyes[0].position[1] + eyes[1].position[1]);
+				g_head.pos[2] = -0.5 * (eyes[0].position[2] + eyes[1].position[2]);
 			}
 			for (int e = 0; e < 2; e++)
 			{
@@ -589,6 +606,8 @@ namespace pcsx2gs::stereo
 	}
 
 	void SetCutscene(bool on) { g_cutsceneWanted.store(on, std::memory_order_relaxed); }
+	void SetMenu(bool on) { g_menuWanted.store(on, std::memory_order_relaxed); }
+	void NoteRecentred() { g_recentres.fetch_add(1, std::memory_order_relaxed); }
 
 	CinemaScreen Cinema()
 	{
@@ -843,6 +862,38 @@ namespace pcsx2gs::stereo
 					g_serial.load(std::memory_order_relaxed) + 1);
 			g_fieldCinema = cinema;
 			g_fieldScene = !cinema ? Gameplay : wantedOrCut ? CinemaScene : CinemaEnding;
+			// A full-screen menu: placed where the head looks as it opens (and again after a recentre), then held.
+			// PS2X_VR_MENU_ANCHOR=0 keeps menus on the gameplay HUD's plane; PS2X_VR_MENU_ANCHOR_SKIP=n leaves the
+			// first n openings there (before/after dumps in one run).
+			{
+				static const bool anchorOn = EnvFloat("PS2X_VR_MENU_ANCHOR", 1.0f) != 0.0f;
+				static uint32_t skip = static_cast<uint32_t>(std::max(0.0f, EnvFloat("PS2X_VR_MENU_ANCHOR_SKIP", 0.0f)));
+				static uint32_t placedAt = 0;
+				static bool wasMenu = false, skipping = false;
+				const bool menu = g_mode.load(std::memory_order_relaxed) == Full && !cinema && g_menuWanted.load(std::memory_order_relaxed);
+				const uint32_t recentres = g_recentres.load(std::memory_order_relaxed);
+				if (menu && !wasMenu)
+				{
+					skipping = skip > 0;
+					if (skipping)
+						skip--;
+				}
+				const bool anchored = menu && anchorOn && !skipping;
+				if (anchored && (!g_fieldMenu || placedAt != recentres))
+				{
+					g_menu = g_head;
+					placedAt = recentres;
+					g_dumpForce = std::max<uint32_t>(g_dumpForce, 2);
+					std::fprintf(stderr, "[vr] menu: placed at yaw %.1f deg, head %.2f %.2f %.2f, from field %u\n", g_menu.yaw * 57.2958,
+						g_menu.pos[0], g_menu.pos[1], g_menu.pos[2], g_serial.load(std::memory_order_relaxed) + 1);
+				}
+				else if (menu && !wasMenu)
+					std::fprintf(stderr, "[vr] menu: up on the HUD plane from field %u\n", g_serial.load(std::memory_order_relaxed) + 1);
+				if (wasMenu && !menu)
+					std::fprintf(stderr, "[vr] menu: closed from field %u\n", g_serial.load(std::memory_order_relaxed) + 1);
+				g_fieldMenu = anchored;
+				wasMenu = menu;
+			}
 			g_lastProj.valid = false;
 			static const uint32_t logEvery = static_cast<uint32_t>(EnvFloat("PS2X_VR_DRAWLOG", 0.0f));
 			g_drawLog = logEvery && (g_serial.load(std::memory_order_relaxed) + 1) % logEvery == 0;
@@ -1344,8 +1395,17 @@ namespace pcsx2gs::stereo
 			for (uint32_t i = 0; i < d.nverts; i++)
 			{
 				GSVertex& v = d.verts[i];
-				// On a plane D ahead in the leveled frame (upright in front of the head, not tilted with the camera).
-				const double ph[3] = {(v.XYZ.X / 16.0 - cam.cx) * D / cam.fx, (v.XYZ.Y / 16.0 - cam.cy) * D / cam.fy, D};
+				// On a plane D ahead in the leveled frame (upright in front of the head, not tilted with the camera). A
+				// full-screen menu's plane is turned to its anchor's yaw, D ahead of the head as it opened.
+				double ph[3] = {(v.XYZ.X / 16.0 - cam.cx) * D / cam.fx, (v.XYZ.Y / 16.0 - cam.cy) * D / cam.fy, D};
+				if (g_fieldMenu)
+				{
+					const double s = std::sin(g_menu.yaw), c = std::cos(g_menu.yaw);
+					const double x = ph[0] * c + ph[2] * s, z = -ph[0] * s + ph[2] * c;
+					ph[0] = x + g_menu.pos[0];
+					ph[1] += g_menu.pos[1];
+					ph[2] = z + g_menu.pos[2];
+				}
 				double pc[3];
 				for (int k = 0; k < 3; k++)
 					pc[k] = xf.level[k * 3 + 0] * ph[0] + xf.level[k * 3 + 1] * ph[1] + xf.level[k * 3 + 2] * ph[2];

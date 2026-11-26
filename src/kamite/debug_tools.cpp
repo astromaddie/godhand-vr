@@ -674,6 +674,19 @@ namespace kamite::debug_tools
         std::memcpy(&g_room, rdram + GameWork::address(GameWork::kRoom), 2);
         // A frame step is one game frame: the game's vblanks per frame (2 at 30 fps, 1 at 60).
         ps2x::timecontrol::setStepVblanks(rdram[GameWork::address(GameWork::kVblankDivider)] == 1u ? 1u : 2u);
+        // KAMITE_CHEATS="god=1 ...": the F2 switches from the start, for scripted runs (the case replay's text; + works
+        // for a space).
+        static const bool envCheats = []() {
+            const char *text = std::getenv("KAMITE_CHEATS");
+            if (text && *text)
+            {
+                std::string words = text;
+                std::replace(words.begin(), words.end(), '+', ' ');
+                applyCheatState(words);
+            }
+            return text && *text;
+        }();
+        (void)envCheats;
         // Cheats.
         if (g_godMode.load(std::memory_order_relaxed))
         {

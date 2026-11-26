@@ -3,6 +3,7 @@
  *
  *   xkey KEY[:MS] ...      tap each key (held MS milliseconds, default 120), 400 ms apart
  *   xkey wait:MS           pause
+ *   xkey button1[:MS] ...  a mouse button (1 left, 2 middle, 3 right): GHR's square, R3 and triangle
  *
  * KEY is an X keysym name (Return, Up, Down, Left, Right, space, Escape, j, k...). Built by tools/steam_frame/build.sh
  * for the Frame; it opens libX11 and libXtst there. */
@@ -47,6 +48,19 @@ int main(int argc, char **argv)
         if (strcmp(name, "wait") == 0)
         {
             sleep_ms(ms);
+            continue;
+        }
+        if (strncmp(name, "button", 6) == 0 && name[6] >= '1' && name[6] <= '3' && !name[7])
+        {
+            const unsigned button = (unsigned)(name[6] - '0');
+            XTestFakeButtonEvent(display, button, True, 0);
+            XFlush(display);
+            sleep_ms(ms);
+            XTestFakeButtonEvent(display, button, False, 0);
+            XFlush(display);
+            printf("xkey: %s %ld ms\n", name, ms);
+            fflush(stdout);
+            sleep_ms(400);
             continue;
         }
         KeySym sym = XStringToKeysym(name);

@@ -565,6 +565,7 @@ namespace pcsx2gs::stereo::xr
 				{
 					a.xrDestroySpace(x.play);
 					x.play = next;
+					NoteRecentred();
 					std::fprintf(stderr, "[vr] recentred: yaw %.1f deg, head at %.2f %.2f %.2f\n", yaw * 57.2958, head.pose.position.x,
 						head.pose.position.y, head.pose.position.z);
 				}

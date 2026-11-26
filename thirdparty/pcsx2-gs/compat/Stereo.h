@@ -43,6 +43,12 @@ namespace pcsx2gs::stereo
 	// the default) such fields go on a screen ahead (cinema_distance, cinema_width), the game's own view with the eyes
 	// the IPD apart, from the field after the change on.
 	void SetCutscene(bool on);
+	// Any thread: a full-screen menu is up (the pause menu and its pages, the shops, the title: menu_buttons.cpp). While
+	// it is, the HUD plane sits where the head looked when it opened (yaw and position) and stays there; gameplay's HUD
+	// keeps to the recentred heading. Read at a field's start.
+	void SetMenu(bool on);
+	// The eye thread, after a recentre: a menu that's up is placed again at the next field.
+	void NoteRecentred();
 	// The cinema screen in the recentred space: distance ahead and width (metres), and its height over its width.
 	struct CinemaScreen
 	{
