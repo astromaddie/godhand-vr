@@ -94,7 +94,8 @@ python3 "$src/tools/steam_frame/validate_elf.py" --sysroot "$sysroot" --output "
     "GHR=$package/GHR" "libpcsx2gs.so=$package/libpcsx2gs.so" "libshaderc_shared.so.1=$package/libshaderc_shared.so.1"
 python3 "$src/tools/steam_frame/write_metadata.py" --source "$src" --package "$package" \
     --pin "sysroot=$sysroot_sha" --pin "zig=$(zig version)"
-# The test tool frame.sh's scripted runs use (not part of the package).
+# The test tools frame.sh's scripted runs use (not part of the package): keyboard (xkey) and controller (vpad) input.
 "$src/tools/steam_frame/zig-cc" -O2 -o "$work/xkey" "$src/tools/steam_frame/xkey.c" \
     "-L$sysroot/usr/lib/aarch64-linux-gnu" -lXtst -lX11 -Wl,--allow-shlib-undefined
+"$src/tools/steam_frame/zig-cc" -O2 -o "$work/vpad" "$src/tools/steam_frame/vpad.c"
 echo "Package: $package"

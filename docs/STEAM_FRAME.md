@@ -1,0 +1,138 @@
+# God Hand on the Steam Frame
+
+2026-11-26. GHR built natively for the Frame (AArch64 Linux, SteamOS), installed as a Steam shortcut called
+`GodHandFrame` and run flat. This is the base the VR work builds on.
+
+## What it is
+
+The same GHR as the x86-64 Linux build, cross-compiled from x86-64 Linux (WSL2 Ubuntu here) with zig 0.16 for
+`aarch64-linux-gnu.2.31`. libc++ is static, so the binary needs glibc 2.31 or newer, the Vulkan loader and the X11
+libraries SDL3 and GLFW open, which the Frame's SteamOS and Steam Linux Runtime 4 both have.
+
+What changed for ARM64, all behind an aarch64 check so the x86-64 build is the same as before:
+
+- `cmake/toolchains/linux-arm64-frame.cmake` and `tools/steam_frame/zig-cc` / `zig-c++`: zig for aarch64 with the
+  Steam Runtime sniper ARM64 sysroot's headers (X11, ALSA, PulseAudio, Wayland, libudev). zig's own libc headers come
+  first, so glibc stays at 2.31.
+- `thirdparty/sse2neon/`: sse2neon 1.9.1 plus one-line `xmmintrin.h`, `smmintrin.h`, etc. that include it. The ~30
+  runtime files that use SSE build unchanged. 1.9 matters because its `_mm_cvttps_epi32` gives x86's 0x80000000 on
+  overflow (NEON saturates), and the VU `ftoi` code relies on that. `_mm_setcsr` maps the rounding mode and FTZ/DAZ
+  onto FPCR, so the PS2's round-to-zero setup carries over.
+- `-ffp-contract=off` on AArch64. clang fuses `a*b+c` into FMA there by default, which x86-64 without `-mfma` never
+  does, and that would change the PS2's float results.
+- PCSX2's GS: no port needed. PCSX2 has had ARM64 support for a while, it just wasn't in the trimmed copy. I copied
+  PCSX2's own ARM64 files from the same commit (`2954ebe`): the NEON `GSVector4_arm64.h` / `GSVector4i_arm64.h`, the
+  vixl SW code generators, `arm64/AsmHelpers` and `3rdparty/vixl`. The x86 `GSVector` headers in the tree are
+  byte-identical to that commit, so the port's GS changes needed nothing on the ARM64 side.
+  `thirdparty/pcsx2-gs/CMakeLists.txt` picks them on AArch64 and sets 4 KB pages and 64-byte cache lines (PCSX2's ARM64
+  defaults are Apple's 16 KB and 128).
+- `PS2X_LOG_FPS=1` writes the FPS Counter line (game frames, presents, emulation speed, worst frame) to the log once a
+  second. Handy for runs nobody watches.
+
+## Building
+
+The game code is generated on the host exactly as `docs/BUILDING.md` says, then only the CMake build is
+cross-compiled:
+
+```sh
+export KAMITE_ISO=/path/to/your-disc.iso KAMITE_ALLOW_DOWNLOADS=1
+python3 -I build.py generate
+python3 -I tools/snr2/snr2.py --iso "$KAMITE_ISO" extract
+python3 -I tools/snr2/gen_modules.py
+python3 -I build.py modules
+python3 -I build.py vu
+KAMITE_ZIG=/path/to/zig-0.16.0/zig tools/steam_frame/build.sh     # work dir: ~/build/ghr-frame
+```
+
+`build.sh` downloads and pins the sniper ARM64 sysroot, reuses the host build's FetchContent sources, builds
+`RelWithDebInfo` with `KAMITE_RELEASE=ON`, strips the debug info into `~/build/ghr-frame/debug/`, checks the ELFs
+(`validate_elf.py`: AArch64, glibc at most 2.31, no libstdc++) and writes `~/build/ghr-frame/package/GodHandFrame/`
+with `BUILD-METADATA.json` (source revision and the SHA-256 of every file). It also builds two test tools that stay
+out of the package, `xkey` and `vpad` (below).
+
+I built in a plain copy of the tree on WSL's own filesystem, not in the Windows checkout: it's much faster than
+`/mnt/d`, and the generated code and everything else made from the disc then never sits next to the git tree. On a
+Windows checkout the shell scripts come out with CRLF line endings; `.gitattributes` now pins `tools/steam_frame/` to
+LF, but `tools/linux/zig-*` still need `sed -i 's/\r$//'` in the copy.
+
+Times on an i9-9900K, `-j12`: generate and the SNR2/VU steps about 7 minutes, the cross build about 20 minutes from
+scratch (most of it is the 10,600 generated files; configure alone is a few minutes because every zig try-compile is
+slow). The package is 171 MB.
+
+The package never holds anything from the disc. GHR reads the image at run time.
+
+## Deploying and running
+
+`tools/steam_frame/frame.sh` follows the shared-Frame booking (`frame-lock.sh`): it claims, checks nothing else runs,
+stops only its own process and releases.
+
+```sh
+F=tools/steam_frame/frame.sh
+$F install ~/build/ghr-frame/package/GodHandFrame   # copy, register the GodHandFrame shortcut, hash-check
+$F disc /path/to/your-disc.iso                       # once: ~/.local/share/GodHandFrame/disc.iso on the Frame
+$F claim 15
+$F start                 # Steam launch, one-shot diag.env: GS snapshots, stops by itself after FRAME_RUN_SECONDS
+$F pad start wait:3000 a # controller input through a virtual pad (vpad)
+$F keys Escape space     # keyboard input through XTest (xkey)
+$F sample 20             # per-thread CPU, placement, audio streams
+$F stop; $F release
+```
+
+On the Frame:
+
+- install folder `~/devkit-game/GodHandFrame`, Steam shortcut `GodHandFrame` (app id 4092219686), compat tool
+  `SteamLinuxRuntime_4-arm64`, started by `LAUNCH-STEAM-FRAME.sh`;
+- play folder `~/.local/share/GodHandFrame` (`KAMITE_HOME`): GHR.ini, controls.ini, saves, caches, logs
+  (`logs/kamite.log`, `logs/run.log`), and the disc image as `disc.iso`. The launcher passes `--iso` when it's there.
+  `frame.sh start` seeds GHR.ini with `[Launcher] Show=0` so a launch goes straight into the game.
+
+`vpad` creates a gamepad through `/dev/uinput` (the steamos user is in the input group). It uses pid.codes' test ids
+(1209:0001). With an Xbox 360 id, Steam Input grabbed it and made its own virtual pad instead, and GHR never saw it.
+
+## Measured on the Frame (2026-11-26)
+
+All from a Steam launch of commit `9c7a940`, flat, 1920x1080 window, PCSX2 GS on Vulkan (Turnip, Adreno 750) at 3x
+internal resolution, Normal difficulty, Stage 1.
+
+- Boot: first frame 741 ms after the GS opened, 72 shaders compiled on the first start. The title shows about
+  20 s after launch with Intro Skipper off, a few seconds with it on.
+- Title: game 30 FPS, 60 presents a second, emulation speed 100%, no vblank time dropped.
+- Stage 1 street fight, 74 s of fighting (run 5): game 30.0 FPS on average (29 to 31), 60 presents a second (59 to 60),
+  speed 100% (lowest second 98%), worst frame 35 ms typically and 54 ms at most. 22.7 ms of vblank time dropped over
+  the whole stretch. Audio: about 48,000 samples a second produced and requested, 0 underruns, through PulseAudio.
+  Two slow seconds (24 FPS, 79% speed) happened while the stage loaded and compiled its shaders on the first start.
+- Per-thread CPU in the fight (`top -H`, 20 s, % of one core): GameThread 43%, a second GameThread 31%, VUThread 20%,
+  GSThread 19%, GIFThread 6%, the rest under 2%. The EE thread itself reports 29% CPU. The process can use cpu3-7, as
+  Steam gives every game; RSS about 500 MB.
+- Input: scripted keyboard (xkey) and a scripted controller (vpad, seen by SDL as `SDL-0: GHR test pad (vpad)`) both
+  took the game from the title through New Game, Normal and the intro into Stage 1, and the fight inputs land (enemies
+  go down, gold drops).
+
+GHR runs God Hand at its own 30 FPS with a lot of headroom: the busiest thread is under half a core.
+
+I didn't compare against a PC run this round.
+
+## What's left
+
+- The Frame's own controllers from a Steam launch. Only the SDL path is proven, with a virtual pad. The real
+  controllers come through Steam Input's virtual gamepad, which only shows up while they're awake.
+- On the Frame GHR thinks it's on a Steam Deck (`Steam Deck detected` in the log), because Steam sets `SteamDeck=1`
+  for every game here. It only picks the Deck's starting window and scale, but the Frame should get its own.
+- The release GHR.ini that GHR writes has `[Sound]` keys its own loader then calls unknown (`unknown setting [sound]
+  Mode (ignored)`). That's not ARM-specific; I haven't looked at the x86 build for it.
+- FPCR's FZ flushes denormal inputs and outputs together and before rounding, where MXCSR has separate FTZ and DAZ
+  after rounding. Nothing in these runs looked off, but I haven't compared game state against the x86 build frame for
+  frame (the replay cases in `tools/fps60` would do it).
+- The rest of the game, saves across a reinstall, and the 60 FPS option.
+
+## Notes for VR
+
+- Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws
+  there are already projected by the game's VU1 microcode, in GS screen space with a 24-bit Z. That's the place for
+  depth-based tricks, not for true stereo.
+- True stereo needs the 3D view before VU1. The camera is `cPlCamera` (`src/kamite/camera.cpp` has the eye,
+  orbit, fov and the hooks that already change them). The VU1 programs run natively (`runtime/ps2_vu1_native.h`,
+  `build.py vu`), so a second eye means submitting the frame's 3D work twice with a shifted view matrix, into two GS
+  targets.
+- The final picture leaves the GS at present (`pcsx2gs_api.h`, the present path on the GS thread), which is where an
+  OpenXR swapchain would take it.

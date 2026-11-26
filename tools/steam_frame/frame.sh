@@ -10,6 +10,7 @@
 #                                   FRAME_SHOT_EVERY fields (default 600) into the test folder, stop after
 #                                   FRAME_RUN_SECONDS (default 600)
 #   frame.sh keys KEY[:MS] ...      scripted keyboard input into the game's window (xkey, XTest)
+#   frame.sh pad STEP ...           scripted controller input: a virtual gamepad through uinput (vpad.c)
 #   frame.sh sample SECONDS         per-thread CPU (top -H), CPU placement, audio streams and the log so far
 #   frame.sh shots                  fetch the GS snapshots so far
 #   frame.sh stop                   stop our game, fetch the log and snapshots, clean the test files
@@ -19,7 +20,7 @@
 # (GHR.ini, saves, caches, logs, disc.iso); the test files live in its test/ folder.
 #
 # FRAME_HOST (default frame), FRAME_LOCK (default ~/.local/bin/frame-lock.sh), FRAME_SESSION (booking name),
-# FRAME_PURPOSE, FRAME_OUT (default ./frame-run), FRAME_XKEY (the built xkey, default ~/build/ghr-frame/xkey),
+# FRAME_PURPOSE, FRAME_OUT (default ./frame-run), FRAME_TOOLS (where build.sh put xkey and vpad, ~/build/ghr-frame),
 # FRAME_DIAG_EXTRA (more diag.env lines).
 set -euo pipefail
 
@@ -34,7 +35,7 @@ test="$state/test"
 binary="[d]evkit-game/$title/GHR"
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 out="${FRAME_OUT:-$PWD/frame-run}"
-xkey="${FRAME_XKEY:-$HOME/build/ghr-frame/xkey}"
+tools="${FRAME_TOOLS:-$HOME/build/ghr-frame}"
 
 remote() { ssh -n -o ConnectTimeout=10 "$host" "$@"; }
 
@@ -121,7 +122,9 @@ start)
     remote "rm -rf ~/$test && mkdir -p ~/$test/shots"
     # The launcher window would wait for a click: straight into the game.
     remote "test -f ~/$state/GHR.ini || printf '[Launcher]\nShow=0\n' > ~/$state/GHR.ini"
-    [[ -f "$xkey" ]] && scp -q "$xkey" "$host:$test/xkey"
+    for tool in xkey vpad; do
+        [[ -f "$tools/$tool" ]] && scp -q "$tools/$tool" "$host:$test/$tool"
+    done
     # One-shot: the launcher sources this and deletes it.
     remote "printf 'export GHR_RUN_SECONDS=%s\nexport PS2X_PCSX2_SNAPSHOT_DIR=%s\nexport PS2X_PCSX2_SNAPSHOT_EVERY=%s\n%s\n' '${FRAME_RUN_SECONDS:-600}' \"\$HOME/$test/shots\" '${FRAME_SHOT_EVERY:-600}' '${FRAME_DIAG_EXTRA:-}' > ~/$state/diag.env"
     read -r id gameid < <(appid)
@@ -144,6 +147,12 @@ keys)
     [[ -n "$pid" ]] || { echo "the game isn't running" >&2; exit 1; }
     display=$(remote "tr '\\0' '\\n' < /proc/$pid/environ | sed -n 's/^DISPLAY=//p'")
     remote "DISPLAY=$display ~/$test/xkey $*"
+    ;;
+pad)
+    ours
+    shift
+    remote "pgrep -f '$binary' >/dev/null" || { echo "the game isn't running" >&2; exit 1; }
+    remote "~/$test/vpad $*"
     ;;
 sample)
     ours
@@ -176,7 +185,7 @@ release)
     "$lock" release "$me"
     ;;
 *)
-    sed -n '2,24p' "$0"
+    sed -n '2,25p' "$0"
     exit 2
     ;;
 esac
