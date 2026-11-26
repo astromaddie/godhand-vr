@@ -229,6 +229,35 @@ setting for that shortcut before trusting `frame.sh pad` there.
   7.2 ms a present, the replay 3.0 ms a field, 0 skipped fields. Per thread (top -H, 20 s): GameThread 42%, GSThread
   31%, GameThread 30%, VUThread 19%, GIFThread 5%, VREyes 1%.
 
+### Round 6 (2026-11-26): a clean cinema, see-through per eye, camera cuts
+
+- The cinema was a lopsided card (round 5 put every vertex on the screen in the eye's view and clipped with the GS
+  scissor, a bounding box, so the game's guard band showed and the corners spilled with the head turned). Now each
+  eye's GS frame is just the flat picture seen from 32 mm to the side, and the eye thread submits it as a projection
+  layer of its own: pose at the eye facing the way the screen faces, fov from the screen's corners. The compositor puts
+  it on the rectangle exactly. I checked that offline: the logged layer fov, composited the way a projection view maps,
+  lands on the ideal 3.6 m by 2.7 m rectangle 3 m ahead with the head straight and turned 30 degrees.
+- Fades: SteamVR's `vrclient.so` on the Frame has no colour scale extension, so the fade is a view-space quad showing
+  one cell of a tiny swapchain of black cells (alpha k/32). Black at once on each switch, 0.08 s hold, 0.25 s up; the
+  cinema's last 8 fields fade out over 0.12 s first.
+- Death, Continue, grabs and the roulette open on cameras that aren't the player's, and in the eyes they came out as
+  a tilted card (seen in run a1: the death sequence and the Continue screen). camera.cpp now flags which camera it
+  sends, and two fields running of another camera go to the cinema too. Run c1's grabs, death and Continue are clean
+  pictures on the screen now. The first field of a switch can still be the old picture, under the fade's black.
+- The see-through oval works per eye. Each eye gets its own world-to-screen inverse (built the way the re-projection
+  moves a vertex, with the game matrix's own depth row), the oval's centre and radii in its view, and its own eye
+  position; camera.cpp sends Gene's middle with the oval. Dumps behind a wall open it round Gene in both eyes, and the
+  open ground has no holes. It's back on in Full mode.
+- The recentre buzzes the pad that held View (0.6 for 80 ms through SDL's rumble).
+- Reached and dumped: the opening cutscene, the title, grabs, the roulette (on the cinema, it opens on its own
+  camera), death and the Continue screen, and the pause menu at a 30 degree head turn. Not reached: a level-up (my
+  keyboard fight only jumps and walks, and I couldn't tell whether vpad's scripted attacks reached the game; Gene died within about 30 s either way) and a shop.
+- The fight at 90 Hz paced eyes (run c1, 96 s from the fight's start): game 30.0 FPS (28 at the lowest second), 60.0
+  fields (59), speed 100.0% (99). Eye thread 85.4 to 86.9 frames a second, 0 missed, 0.06 to 0.07 ms of CPU a frame.
+  PCSX2's GPU 6.3 to 9.2 ms a present (5.0 to 7.2 in round 5; the oval's shader is back on in the scenery draws), 0
+  skipped fields. Per thread (top -H, 20 s): GameThread 43%, GSThread 35%, GameThread 32%, VUThread 21%, GIFThread 6%,
+  VREyes 1%.
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws
