@@ -2300,6 +2300,12 @@ void GSState::GIFRegHandlerTRXDIR(const GIFReg* RESTRICT r)
 
 	m_env.TRXDIR = r->TRXDIR;
 
+	// pcsx2gs (Kamite): VR stereo's transfer log (diagnostics, compat/Stereo.cpp).
+	if (pcsx2gs::stereo::On())
+		pcsx2gs::stereo::NoteTransfer(m_env.TRXDIR.XDIR, m_env.BITBLTBUF.SBP, m_env.BITBLTBUF.SBW, m_env.BITBLTBUF.SPSM,
+			m_env.BITBLTBUF.DBP, m_env.BITBLTBUF.DBW, m_env.BITBLTBUF.DPSM, m_env.TRXPOS.SSAX, m_env.TRXPOS.SSAY,
+			m_env.TRXPOS.DSAX, m_env.TRXPOS.DSAY, m_env.TRXREG.RRW, m_env.TRXREG.RRH);
+
 	switch (m_env.TRXDIR.XDIR)
 	{
 		case 0: // host -> local

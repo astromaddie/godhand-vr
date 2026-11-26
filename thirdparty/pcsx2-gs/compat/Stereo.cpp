@@ -159,6 +159,65 @@ namespace pcsx2gs::stereo
 		std::mutex g_statsMutex;
 		Stats g_stats = {};
 
+		// The pause menu (Full mode). A pause field draws no world: it blurs the last picture into the scene buffer and
+		// draws the menu as one full-frame 2D picture, which goes on the HUD plane. On the PS2 the menu covers the
+		// screen; in an eye the rest is whatever the scene buffer holds (the fog teal). So in such a field, right before
+		// its first 2D draw into the scene, each eye's last world picture goes into the scene buffer, dimmed: the menu
+		// panel floats in front of the frozen stereo world.
+		GSTexture* g_lastWorld[2] = {};
+		uint32_t g_passWorld = 0;   // perspective world draws in this eye's pass so far
+		bool g_passBlur = false;     // this pass drew a full-frame 2D picture into the scene with no world before it
+		bool g_passBackdrop = false; // the frozen world went in already this pass
+		void PassReset()
+		{
+			g_passWorld = 0;
+			g_passBlur = false;
+			g_passBackdrop = false;
+		}
+		// A buffer this field drew into, other than the scene itself (the blur's).
+		bool DrawnBuffer(uint32_t tbp, uint32_t scene)
+		{
+			if (tbp == scene)
+				return false;
+			for (const Touched& t : g_touched)
+				if (t.bp == tbp && t.type == GSTextureCache::RenderTarget)
+					return true;
+			return false;
+		}
+		void FrozenWorld(const DrawCtx& d)
+		{
+			GSTexture* src = g_lastWorld[g_eye];
+			if (!src || !g_texture_cache)
+				return;
+			GSTextureCache::Target* target = g_texture_cache->GetExactTarget(d.frame_fbp << 5, d.frame_fbw, GSTextureCache::RenderTarget, (d.frame_fbp << 5) + 1);
+			GSTexture* live = target ? target->m_texture : nullptr;
+			if (!live || live->IsDepthStencil())
+				return;
+			static const float dim = std::clamp(EnvFloat("PS2X_VR_PAUSE_DIM", 0.45f), 0.0f, 1.0f);
+			const float params[4] = {dim, 1.0f, 0.8f, 1.0f}; // brightness, contrast, saturation, gamma (shadeboost.glsl)
+			g_gs_device->KamiteShadeBoost(src, live, params);
+			g_passBackdrop = true;
+		}
+		void KeepWorld()
+		{
+			for (int e = 0; e < 2; e++)
+			{
+				GSTexture* eye = g_eyeTex[e];
+				if (!eye || eye->IsDepthStencil())
+					continue;
+				GSTexture*& copy = g_lastWorld[e];
+				if (copy && (copy->GetSize() != eye->GetSize() || copy->GetFormat() != eye->GetFormat()))
+				{
+					g_gs_device->Recycle(copy);
+					copy = nullptr;
+				}
+				if (!copy)
+					copy = g_gs_device->CreateRenderTarget(eye->GetWidth(), eye->GetHeight(), eye->GetFormat(), false, false);
+				if (copy)
+					g_gs_device->CopyRect(eye, copy, GSVector4i(0, 0, eye->GetWidth(), eye->GetHeight()), 0, 0);
+			}
+		}
+
 		Settings Current()
 		{
 			std::lock_guard<std::mutex> lock(g_inputMutex);
@@ -360,6 +419,18 @@ namespace pcsx2gs::stereo
 				if (s != 0xFFFFFFFFu && tbp >= (s << 5) && tbp < (s << 5) + 10u * 512u)
 					return true;
 			return false;
+		}
+
+		// A billboard vertex (Q = 1, depth from Z through the world fit) with a usable depth: 0.2 to 400 m, and not one
+		// the game's clipper threw far off the screen.
+		bool BillboardVertex(const DrawCtx& d, uint32_t i, double za, double zb)
+		{
+			const GSVertex& v = d.verts[i];
+			const double w = zb / (v.XYZ.Z - za);
+			if (!(w > 0.2 && w < 400.0))
+				return false;
+			const double x = (v.XYZ.X - d.ofx) / 16.0, y = (v.XYZ.Y - d.ofy) / 16.0;
+			return x > d.scax0 - 1024.0 && x < d.scax1 + 1024.0 && y > d.scay0 - 1024.0 && y < d.scay1 + 1024.0;
 		}
 
 		// Projects an eye-space point into the GS frame. False when behind the near plane or off the GS range.
@@ -572,6 +643,7 @@ namespace pcsx2gs::stereo
 			g_startOk = g_gs_renderer->KamiteSaveState(g_start);
 			g_eye = 0;
 			ZReset();
+			PassReset();
 			PrepareEyes();
 			static const uint32_t logEvery = static_cast<uint32_t>(EnvFloat("PS2X_VR_DRAWLOG", 0.0f));
 			g_drawLog = logEvery && (g_serial.load(std::memory_order_relaxed) + 1) % logEvery == 0;
@@ -581,9 +653,65 @@ namespace pcsx2gs::stereo
 
 	namespace
 	{
+		// PS2X_VR_WATCH=<from>-<to>[,...] (blocks, hex): a field whose first pass draws or transfers into one of those
+		// ranges gets its whole draw and transfer log printed ([vr-watch]), up to PS2X_VR_WATCH_MAX fields (default 40).
+		struct WatchRange
+		{
+			uint32_t from, to;
+		};
+		const std::vector<WatchRange>& Watch()
+		{
+			static const std::vector<WatchRange> ranges = []() {
+				std::vector<WatchRange> r;
+				const char* v = std::getenv("PS2X_VR_WATCH");
+				while (v && *v)
+				{
+					char* end = nullptr;
+					const unsigned long a = std::strtoul(v, &end, 16);
+					if (end == v)
+						break;
+					unsigned long b = a + 1;
+					v = end;
+					if (*v == '-')
+					{
+						b = std::strtoul(v + 1, &end, 16);
+						v = end;
+					}
+					r.push_back({static_cast<uint32_t>(a), static_cast<uint32_t>(b)});
+					while (*v == ',' || *v == ' ')
+						v++;
+				}
+				return r;
+			}();
+			return ranges;
+		}
+		uint32_t Watched(uint32_t bp) // a bit per range
+		{
+			uint32_t hit = 0;
+			for (size_t i = 0; i < Watch().size() && i < 32; i++)
+				if (bp >= Watch()[i].from && bp < Watch()[i].to)
+					hit |= 1u << i;
+			return hit;
+		}
+		std::string g_fieldLog, g_prevLog[2]; // this field's and the two before it
+		uint32_t g_watchHit = 0;
+		uint32_t g_watchPrinted[32] = {}; // per range
+		char g_note[160] = {}; // extra detail for the draw being logged (the billboard fit)
+		void LogLine(const char* line)
+		{
+			if (g_drawLog)
+				std::fputs(line, stderr);
+			else if (!Watch().empty())
+				g_fieldLog += line;
+		}
+
 		void LogDraw(const DrawCtx& d, const char* rule)
 		{
-			if (!g_drawLog || g_eye != 0)
+			if (g_eye != 0)
+				return;
+			if (!Watch().empty())
+				g_watchHit |= Watched(d.frame_fbp << 5);
+			if (!g_drawLog && Watch().empty())
 				return;
 			int x0 = 0xFFFF, x1 = 0, y0 = 0xFFFF, y1 = 0;
 			float q0 = 1e30f, q1 = -1e30f;
@@ -599,17 +727,39 @@ namespace pcsx2gs::stereo
 				z0 = std::min<uint32_t>(z0, d.verts[i].XYZ.Z);
 				z1 = std::max<uint32_t>(z1, d.verts[i].XYZ.Z);
 			}
+			// PS2X_VR_WATCH_TEX=<block>: a full-frame draw sampling that texture triggers the watch too (bit 31).
+			static const long watchTex = []() { const char* t = std::getenv("PS2X_VR_WATCH_TEX"); return t && *t ? static_cast<long>(std::strtoul(t, nullptr, 16)) : -1L; }();
+			if (watchTex >= 0 && d.tme && d.tex_tbp == static_cast<uint32_t>(watchTex) && (x1 - x0) >= 16 * 400 && (y1 - y0) >= 16 * 380)
+				g_watchHit |= 1u << 31;
 			const GSVertex& v = d.verts[0];
-			std::fprintf(stderr, "[vr-draw] eye %d %s: prim %d tme %d fst %d fb %x/%u psm %x z %x%s tex %x n %u box %.1f..%.1f x %.1f..%.1f q %g..%g z %u..%u abe %d "
-								 "rgba %02x%02x%02x%02x scissor %d..%d x %d..%d\n",
+			char line[640];
+			std::snprintf(line, sizeof(line), "[vr-draw] eye %d %s: prim %d tme %d fst %d fb %x/%u psm %x z %x%s tex %x n %u box %.1f..%.1f x %.1f..%.1f q %g..%g z %u..%u abe %d "
+								 "rgba %02x%02x%02x%02x scissor %d..%d x %d..%d%s\n",
 				g_eye, rule, d.prim_class, d.tme, d.fst, d.frame_fbp, d.frame_fbw, d.frame_psm, d.zbuf_zbp, d.zbuf_zmsk ? " (masked)" : "",
 				d.tex_tbp, d.nverts, (x0 - d.ofx) / 16.0, (x1 - d.ofx) / 16.0, (y0 - d.ofy) / 16.0, (y1 - d.ofy) / 16.0, q0, q1, z0, z1, d.abe,
-				v.RGBAQ.R, v.RGBAQ.G, v.RGBAQ.B, v.RGBAQ.A, d.scax0, d.scax1, d.scay0, d.scay1);
+				v.RGBAQ.R, v.RGBAQ.G, v.RGBAQ.B, v.RGBAQ.A, d.scax0, d.scax1, d.scay0, d.scay1, g_note);
+			LogLine(line);
 		}
+	}
+
+	void NoteTransfer(int dir, uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t dbp, uint32_t dbw, uint32_t dpsm,
+		int sx, int sy, int dx, int dy, int w, int h)
+	{
+		if (g_eye != 0 || g_replaying)
+			return;
+		if (!Watch().empty() && dir != 1)
+			g_watchHit |= Watched(dbp);
+		if (!g_drawLog && Watch().empty())
+			return;
+		char line[256];
+		std::snprintf(line, sizeof(line), "[vr-xfer] dir %d src %x/%u psm %x at %d,%d -> dst %x/%u psm %x at %d,%d size %dx%d\n", dir, sbp, sbw,
+			spsm, sx, sy, dbp, dbw, dpsm, dx, dy, w, h);
+		LogLine(line);
 	}
 
 	void PrepareDraw(const DrawCtx& d)
 	{
+		g_note[0] = 0;
 		Touch(d.frame_fbp << 5, d.frame_fbw, GSTextureCache::RenderTarget);
 		if (!d.zbuf_zmsk)
 			Touch(d.zbuf_zbp << 5, d.frame_fbw, GSTextureCache::DepthStencil);
@@ -664,10 +814,29 @@ namespace pcsx2gs::stereo
 			// writes depth.
 			if (unitQ && (mode == Identity || !d.zbuf_zmsk || !ZFit(za, zb)))
 				stq = false;
+			// Every vertex needs a depth in range, except clipped ones: a blob shadow close to the camera comes with
+			// vertices the game's clipper left at Z near 0 (the far plane) and X, Y around -1800. Those are dropped with
+			// their triangles; the rest of the draw is still a billboard. Left as 2D, it stayed at the game's screen spot
+			// in both eyes (the teal and gold patch under Gene). A draw that's all far (Z 0: menus, fades) stays 2D.
+			double w0 = 1e30, w1 = -1e30;
+			uint32_t inRange = 0;
 			for (uint32_t i = 0; i < d.nverts && stq && unitQ; i++)
 			{
 				const double w = zb / (d.verts[i].XYZ.Z - za);
-				stq = w > 0.2 && w < 400.0;
+				w0 = std::min(w0, w);
+				w1 = std::max(w1, w);
+				if (BillboardVertex(d, i, za, zb))
+					inRange++;
+				else if (w > 0.0 && w <= 0.2)
+					stq = false; // nearer than any billboard: not one
+			}
+			if (unitQ && stq && inRange < 3)
+				stq = false;
+			if (unitQ && (g_drawLog || !Watch().empty()))
+			{
+				double fa = 0, fb = 0;
+				const bool now = ZFitNow(fa, fb);
+				std::snprintf(g_note, sizeof(g_note), " | fit %s n %.0f a %.1f b %.1f used a %.1f b %.1f w %.2f..%.2f", now ? "now" : "prev", g_zn, fa, fb, za, zb, w0, w1);
 			}
 		}
 		if (full) // the game camera for what gets re-projected, the HUD's own for the rest
@@ -692,6 +861,7 @@ namespace pcsx2gs::stereo
 			g_stats.draws_world++;
 			if (!unitQ)
 			{
+				g_passWorld++;
 				g_frameRect[0] = d.scax0;
 				g_frameRect[1] = d.scay0;
 				g_frameRect[2] = d.scax1 + 1;
@@ -715,7 +885,7 @@ namespace pcsx2gs::stereo
 			{
 				GSVertex& v = d.verts[i];
 				const float q = unitQ ? static_cast<float>((v.XYZ.Z - za) / zb) : v.RGBAQ.Q;
-				if (!(q > 0.0f) || !std::isfinite(q))
+				if (!(q > 0.0f) || !std::isfinite(q) || (unitQ && !BillboardVertex(d, i, za, zb)))
 				{
 					bad[i] = 1;
 					anyBad = true;
@@ -748,6 +918,8 @@ namespace pcsx2gs::stereo
 			if (d.tme && ReadsPicture(d.tex_tbp))
 			{
 				g_stats.draws_flat++;
+				if (full && g_passWorld == 0 && d.frame_fbp != d.dispfb[0] && d.frame_fbp != d.dispfb[1] && DrawnBuffer(d.tex_tbp, d.frame_fbp << 5))
+					g_passBlur = true;
 				LogDraw(d, "reads-picture");
 				return;
 			}
@@ -780,6 +952,8 @@ namespace pcsx2gs::stereo
 					return;
 				}
 			}
+			if (full && g_passBlur && !g_passBackdrop && g_passWorld == 0)
+				FrozenWorld(d);
 			g_stats.draws_hud++;
 			LogDraw(d, "hud");
 			const double D = std::clamp<double>(set.hud_distance, 0.3, 10.0);
@@ -848,6 +1022,7 @@ namespace pcsx2gs::stereo
 			}
 		}
 		const bool endOk = g_gs_renderer->KamiteSaveState(g_end);
+		uint32_t leftWorldField = 0;
 		const std::vector<Touched> touchedL = g_touched;
 		if (g_startOk && endOk && !g_stream.empty())
 		{
@@ -859,6 +1034,8 @@ namespace pcsx2gs::stereo
 			g_gs_renderer->KamiteLoadState(g_start);
 			g_zNext = ZFitNow(g_zNextA, g_zNextB); // the left pass's whole field: the next field's fallback
 			ZReset();
+			leftWorldField = g_passWorld;
+			PassReset();
 			g_eye = 1;
 			g_replaying = true;
 			const uint32_t qwc = static_cast<uint32_t>(g_stream.size() / 16u);
@@ -905,8 +1082,38 @@ namespace pcsx2gs::stereo
 			auto it = g_store[e].find(Key(disp << 5, GSTextureCache::RenderTarget));
 			g_eyeTex[e] = it != g_store[e].end() ? it->second : nullptr;
 		}
+		if (g_mode.load(std::memory_order_relaxed) == Full && leftWorldField >= 20 && g_eyeTex[0] && g_eyeTex[1])
+			KeepWorld();
 		DumpEyes();
 		g_drawLog = false;
+		bool watchPrint = false;
+		for (int i = 0; i < 32; i++)
+			if ((g_watchHit >> i) & 1u && g_watchPrinted[i] < static_cast<uint32_t>(EnvFloat("PS2X_VR_WATCH_MAX", 20.0f)))
+			{
+				g_watchPrinted[i]++;
+				watchPrint = true;
+			}
+		if (watchPrint)
+		{
+			for (int k = 1; k >= 0; k--)
+				if (!g_prevLog[k].empty())
+				{
+					std::fprintf(stderr, "[vr-watch] field %u-%d begin\n", g_serial.load(std::memory_order_relaxed), k + 1);
+					std::fputs(g_prevLog[k].c_str(), stderr);
+				}
+			g_prevLog[0].clear();
+			g_prevLog[1].clear();
+			std::fprintf(stderr, "[vr-watch] field %u begin\n", g_serial.load(std::memory_order_relaxed));
+			std::fputs(g_fieldLog.c_str(), stderr);
+			std::fprintf(stderr, "[vr-watch] field %u end\n", g_serial.load(std::memory_order_relaxed));
+		}
+		else
+		{
+			g_prevLog[1].swap(g_prevLog[0]);
+			g_prevLog[0].swap(g_fieldLog);
+		}
+		g_fieldLog.clear();
+		g_watchHit = 0;
 		// The headset: this field's eye pictures into the swapchains, with the poses they were drawn for.
 		if (g_eyeTex[0] && g_eyeTex[1] && g_frameRect[2] > g_frameRect[0] && g_frameRect[3] > g_frameRect[1])
 		{
