@@ -128,7 +128,7 @@ namespace pcsx2gs::stereo
 	// Counters for the log line (any thread).
 	struct Stats
 	{
-		uint64_t fields, replayed, skipped, draws_world, draws_hud, draws_flat, tris_dropped, copies;
+		uint64_t fields, replayed, skipped, draws_world, draws_hud, draws_flat, tris_dropped, copies, swaps;
 		uint64_t camera_mid_field; // fields whose camera changed while their stream came in
 		double replay_ms;
 		double gpu_ms; uint64_t gpu_presents; // GPU time per present (both eyes and the copies), from PCSX2's timer

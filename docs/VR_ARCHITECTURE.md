@@ -1,6 +1,6 @@
 # God Hand VR: architecture
 
-2026-11-27 (round 10). Current state of the VR work on the Steam Frame. Chronology goes in `docs/STEAM_FRAME.md`.
+2026-11-27 (round 11). Current state of the VR work on the Steam Frame. Chronology goes in `docs/STEAM_FRAME.md`.
 
 ## The probe facts
 
@@ -40,6 +40,15 @@ How it runs (`thirdparty/pcsx2-gs/compat/Stereo.cpp`):
    the end of the left pass is restored, so the game's next field carries on from exactly what it would have seen
    flat. Then the vsync composes and presents (the window shows the left eye).
 3. Each eye's picture is that eye's copy of the target the display points at.
+
+Since round 11 the saving and restoring is a swap, not a copy (`PS2X_VR_SWAP=0` keeps the copies). Each target the
+field drew keeps a parked texture with the other eye's picture. After the left pass the target's texture and the
+parked one change places, and again after the right pass, so the target holds the left eye's picture and the
+parked texture the right eye's. The texture cache's sources made from the target are dropped at each swap, so a
+source made in one eye's pass is never sampled in the other's. A target seen for the first time is copied once.
+Four full-target copies a field became two pointer swaps; at 4x that took PCSX2's GPU time from 13.0 to 12.2 ms a
+present. The identity check (both eyes the game's view) differs by up to a few hundred pixels per eye with swaps or
+with copies alike, so that's older than the swaps.
 
 What runs twice is GS work only: vertex queue, texture cache, draws. Game logic, VU1, sound, RNG and the EE's GS
 reads all run once. Feedback effects (a draw reading last frame's picture) read their own eye's last picture,
@@ -331,6 +340,10 @@ None of them is written to GHR.ini unless the user adds it. Before round 9 `cuts
   runtime's own calls might. It doesn't stand in for the compositor's real GPU work or timing, the runtime's waits,
   or the display's deadline (no missed frames), so it's a floor for the worn load, not the same thing.
 - `PS2X_VR_MIRROR=1` presents the flat window while the headset runs (it's off then by default, see above).
+- `PS2X_VR_SWAP=0` saves and restores the eyes' targets by copying, as before round 11. `PS2X_VR_HOLD_KEEP=0` puts a
+  held camera's own eye, look, up and fov back right after its update, as before round 11 (the fighters then drop
+  out of suplex holds). Since round 11 they stay until the camera's next update, and go back there only where
+  nothing else wrote meanwhile.
 - `PS2X_VR_PAD_SCRIPT=<file>`: scripted controller action values for unattended runs. When the file appears the eye
   thread reads it, deletes it and plays it through the same snapshot, gate and merge as real presses. Tokens are
   `<controls>:<ms>`, controls joined by `+`: `a b x y lb rb lt rt ls rs view menu up down left right`, and `lx= ly= rx=
@@ -460,15 +473,49 @@ to 5% on this): share of the eye's lower half in the band.
 The trace's sight line from the fight's middle to the held eye crossed the stage's collision in every traced update
 of a1's first hold (and the scenario hold's made-up eye), and in none of a6's 39.
 
+## Measured (2026-11-27, round 11: resolution and frame rate)
+
+Stage 1's fight at 90 Hz paced eyes (`PS2X_VR_FORCE_HZ=90`, 2 s span), pad script, god mode and dizzy on, about 200
+s after the stage load, forced render in standby. The settings came from the environment (`PS2X_GS_SCALE`,
+`KAMITE_FPS60`). Speed and game FPS are averages with the lowest second in brackets; GPU is PCSX2's per present.
+
+| Run | Build | Internal x Fps60 | Game FPS | Fields/s | Speed | Skipped | GPU ms/present | Eye fps |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| b1 | round 10 | 3x, 30 | 30.0 (29) | 60.0 (58) | 100.0% (99) | 0 | 7.3 (6.0 to 8.7) | 85.4 to 86.8 |
+| r4 | round 10 | 4x, 30 | 29.8 (22) | 59.4 (44) | 99.1% (75) | 0 | 13.0 (11.2 to 16.0) | 54.9 to 85.9 |
+| x-dof | round 10, DOF off | 4x, 30 | 29.0 (20) | 58.0 (40) | 96.6% (66) | 0 | 14.6 | 26.9 to 84.8 |
+| s4 | swaps | 4x, 30 | 29.5 (21) | 59.0 (44) | 98.4% (72) | 0 | 12.2 (10.2 to 15.4) | 59.2 to 86.0 |
+| c4 | swaps | 4x, 30 | 29.9 (21) | 59.8 (43) | 99.6% (70) | 0 | 12.0 (9.9 to 14.1) | 67.3 to 86.7 |
+| f3 | swaps, held fix | 3x, 60 | 58.6 (40) | 58.6 (40) | 97.6% (67) | 0 | 13.9 (10.6 to 21.9) | 21.7 to 86.3 |
+| f3g | same, `TU_DEBUG=gmem` | 3x, 60 | 58.2 (38) | 58.2 (38) | 97.0% (63) | 0 | 14.5 | 31.0 to 86.5 |
+| h1 | final | 3x, 30 | 30.0 (29) | 60.0 (58) | 100.0% (98) | 0 | | |
+
+- The GPU clock sat at 903 MHz the whole time in every run, so it says nothing about load. GPU temperature went from
+  50 to 75 C over the session. Per-thread CPU at 3x, 30 FPS: GameThread 41% and 30%, GSThread 27%, VUThread 18%;
+  at 3x, 60 FPS: 54%, 41%, GSThread 46%, VUThread 31%. The CPU has room; the GPU doesn't.
+- A Turnip trace (`MESA_GPU_TRACES=print_json`) of the 4x fight: about 880 ms of GPU a second. Per eye and game
+  frame: a 1.7 ms two-draw pass (the game's full-frame sprites that write one depth with ALWAYS), the world pass
+  (6 to 7 ms tiled, plus about 2 ms more), three pairs of post passes (a one-draw 512x448 pass reading the frame,
+  about 0.9 ms, then a full-resolution one-draw pass with depth, about 0.7 ms), and a chain of small 512x448 blur
+  passes. Low-resolution Z is off in every pass; the depth writes with ALWAYS turn it off.
+- Things that didn't help: depth of field off (`PS2X_PCSX2_DOF=0`, run x-dof), `TU_DEBUG=gmem` (f3g), and turning
+  those depth-writing sprites into a depth clear plus the draw with depth writes masked (run z4: 15.7 ms a present
+  against 12.0; a clear outside the pass costs more than the draw). The last one isn't in the code.
+- So 3x at 30 FPS is what holds with margin: about 7.3 ms of PCSX2 GPU per present, half a field's 16.7 ms, and
+  the lowest second at 98 to 99%. 4x needs about 20% less GPU and 3x at 60 FPS about 25 to 30% less. Standby GPU
+  times are a floor for the worn load, so the margin counts.
+- What the eye can use: SteamVR recommends 1728x1728 eyes (we use 2160x2160). The GS frame (512x448 at the scale)
+  covers the same fov as the swapchain, so 3x (1536x1344) is a little under the recommended size, 4x (2048x1792)
+  is about at it, and 5x and up is detail the eye can't resolve.
+- `Fps60=1` in VR plays at 60 game frames a second (30 in cutscenes, as flat), replays every field, and the held
+  cameras update every 16.7 ms. Scene detection, holds, the cinema, menus and the test-run guard behaved as at 30.
+
 ## Known defects
 
 - The scenario's shots during play (0x463580, the stronger enemy walking in) hold the player's own view, so the
   enemy's entrance happens off to the side or behind you. Showing the shot itself is open (the user's call).
 - A held view follows the fighters' middle, so after a throw the view drifts a metre or two toward where the body
   landed, and an enemy walking past the eye can fill part of it (no oval in a hold).
-- Suplexes (0x463970): at the hold's 40th field neither Gene nor the thrown enemy is in the picture in runs a3 and a6
-  (the fence they broke and a bystander are), while their positions and model matrices put both 2 to 5 m in front
-  of the held eye. The first field frames the grab well. Not found yet.
 - The title is sometimes a 4:3 menu frame to the port (`hud_layout.cpp` pillarboxes it), so its cinema screen flips
   between 3.6 by 2.7 and 3.6 by 2.02 m with the flat window's shape. Cutscenes and movies are 16:9.
 
@@ -505,6 +552,8 @@ of a1's first hold (and the scenario hold's made-up eye), and in none of a6's 39
 | Camera cuts (death, Continue, grabs, roulette) on the cinema | vr-stereo, 2026-11-26 | `[vr] scene` switches and dumps (round 6); replaced in round 9 for play | |
 | Cinema screen in the picture's shape (16:9) | vr-scenes, 2026-11-26 | `cinema screen: 3.60 x 2.02 m`; a face from the title's attract scene on 4:3 and on 16:9 | |
 | Game camera moves during play held on the player's view | vr-scenes, 2026-11-26 | Stage 1 fight: roulette and grab cameras held, no cinema switch during play | |
+| Eye targets swapped, not copied | vr-perf, 2026-11-27 | 0 skipped fields; 4x GPU 13.0 to 12.2 ms a present; identity differences the same as with copies | |
+| Suplex holds keep the fighters in view | vr-perf, 2026-11-27 | dumps at each hold's 40th field, same build with and without the fix (`PS2X_VR_HOLD_KEEP=0`) | |
 | Held views framed on the fight, eye clear of the walls, no band | vr-holds, 2026-11-27 | Stage 1 fight dumps at each hold's first and 40th field; dither band in the lower half of the eye from up to 96% to 6% or less; held eye's line to the fight clear of collision in every traced update | |
 | Pad script steps on paced eye frames | vr-holds, 2026-11-27 | Stage 1 route at FORCE_HZ=90 with the default 2 s span, eyes at 85 to 87 a second | |
 | A test run quits when the headset is worn | vr-scenes, 2026-11-26 | self-test: script dropped, clean exit 0 in 0.2 s (session state 4/5 itself needs a wearer) | |

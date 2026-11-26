@@ -350,6 +350,22 @@ setting for that shortcut before trusting `frame.sh pad` there.
 - Left: in the suplexes the two fighters drop out of the picture by the 40th field though the game puts them in
   front of the eye. `PS2X_VR_HOLD_TRACE=1` logs the cameras, Gene, the enemies and the held eye for it.
 
+### Round 11 (2026-11-27): resolution and frame rate
+
+- I measured the Stage 1 fight at 90 Hz paced eyes for 3x and 4x at 30 FPS and 3x at 60 FPS (`Fps60=1`). Only 3x at
+  30 FPS holds full speed: 4x drops to 70 to 75% at its worst second and 3x at 60 FPS to 67%. The GPU is the limit
+  (a Turnip trace at 4x puts it at about 880 ms a second). The numbers are in `docs/VR_ARCHITECTURE.md`. The VR
+  defaults stay `InternalResolution=3` and `Fps60=0`.
+- The eyes' targets are swapped now, not copied four times a field. That took about 6% off PCSX2's GPU time at 4x.
+  Two other things I tried didn't help and aren't in: depth of field off, and turning the game's full-frame depth
+  writes into real depth clears (slower, 15.7 against 12.0 ms a present).
+- 60 FPS works in VR as in the flat game: 60 game frames a second in play, 30 in cutscenes, every field replayed,
+  held cameras updating every 16.7 ms, scene switches, menus and the cinema as at 30. The held view's eases step
+  the same per second at either rate. It's the GPU that can't keep up with it at 3x yet.
+- Suplexes keep Gene and the thrown enemy in view to the end of the hold. The hold used to put the camera's own
+  values back right after its update, and whatever reads them later in the frame got the game's shot. Now they go
+  back at the camera's next update (`PS2X_VR_HOLD_KEEP=0` for the old way).
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws

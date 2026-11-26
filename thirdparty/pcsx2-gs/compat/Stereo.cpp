@@ -517,6 +517,100 @@ namespace pcsx2gs::stereo
 			g_stats.copies++;
 		}
 
+		// Round 11: the eyes' targets by swapping textures, not copying them. Store and Restore move every target the
+		// field drew four times a field (left eye out, right in, right out, left in). At 4x that's about 60 MB a set
+		// and several GB a second, which a phone GPU's bandwidth feels. Here each target keeps a parked texture with
+		// the other eye's picture, and the target's own texture is swapped with it after each pass. That's the same
+		// as the copies: the picture moves with the texture, so the device's bound textures and render passes stay
+		// right. The texture cache's sources made from the target are dropped at each swap, so a source made in one
+		// eye's pass is never sampled in the other's. PS2X_VR_SWAP=0 keeps the copies.
+		std::unordered_map<uint64_t, GSTexture*> g_parked; // per target: the eye's picture not in the target now
+		std::vector<Touched> g_swapped;                    // swapped (or parked) after the left pass, to swap back
+
+		bool SwapOn()
+		{
+			static const bool on = EnvFloat("PS2X_VR_SWAP", 1.0f) != 0.0f;
+			return on;
+		}
+
+		GSTextureCache::Target* TargetOf(const Touched& t)
+		{
+			return g_texture_cache ? g_texture_cache->GetExactTarget(t.bp, t.bw, t.type, t.bp + 1) : nullptr;
+		}
+
+		bool SameShape(const GSTexture* a, const GSTexture* b)
+		{
+			return a->GetSize() == b->GetSize() && a->GetFormat() == b->GetFormat() && a->IsDepthStencil() == b->IsDepthStencil();
+		}
+
+		GSTexture* CopyOf(GSTexture* live)
+		{
+			GSTexture* copy = live->IsDepthStencil() ? g_gs_device->CreateDepthStencil(live->GetWidth(), live->GetHeight(), false, false)
+													 : g_gs_device->CreateRenderTarget(live->GetWidth(), live->GetHeight(), live->GetFormat(), false, false);
+			if (copy)
+			{
+				g_gs_device->CopyRect(live, copy, GSVector4i(0, 0, live->GetWidth(), live->GetHeight()), 0, 0);
+				g_stats.copies++;
+			}
+			return copy;
+		}
+
+		// After the left pass: the right eye's last picture goes into the target and the left one is parked. The first
+		// time there's no right picture yet, so the left one is copied and the right pass starts from it (as Restore
+		// does when it finds nothing).
+		void SwapToRight(const Touched& t)
+		{
+			GSTextureCache::Target* target = TargetOf(t);
+			GSTexture* live = target ? target->m_texture : nullptr;
+			if (!live)
+				return;
+			GSTexture*& parked = g_parked[Key(t.bp, t.type)];
+			if (parked && !SameShape(parked, live))
+			{
+				g_gs_device->Recycle(parked);
+				parked = nullptr;
+			}
+			if (!parked)
+			{
+				parked = CopyOf(live);
+				if (!parked)
+					return;
+			}
+			else
+			{
+				std::swap(target->m_texture, parked);
+				g_texture_cache->InvalidateSourcesFromTarget(target);
+				g_stats.swaps++;
+			}
+			g_swapped.push_back(t);
+		}
+
+		// After the right pass: the left eye's picture back into the target, the right one parked. A target the left
+		// pass didn't have (or one resized or gone meanwhile) keeps the right picture, as Restore leaves it then.
+		void SwapToLeft(const Touched& t, bool wasSwapped)
+		{
+			GSTextureCache::Target* target = TargetOf(t);
+			GSTexture* live = target ? target->m_texture : nullptr;
+			auto it = g_parked.find(Key(t.bp, t.type));
+			GSTexture* parked = it != g_parked.end() ? it->second : nullptr;
+			if (wasSwapped && live && parked && SameShape(parked, live))
+			{
+				std::swap(target->m_texture, it->second);
+				g_texture_cache->InvalidateSourcesFromTarget(target);
+				g_stats.swaps++;
+				return;
+			}
+			// The parked texture (if any) holds the left picture now, or has the wrong shape: start it again.
+			if (parked)
+			{
+				g_gs_device->Recycle(parked);
+				g_parked.erase(it);
+			}
+			if (live)
+				if (GSTexture* copy = CopyOf(live))
+					g_parked[Key(t.bp, t.type)] = copy;
+		}
+
 		// PS2X_VR_DUMP=<dir>: both eye pictures every PS2X_VR_DUMP_EVERY replayed fields (default 300) as BMP.
 		uint32_t g_dumpForce = 0; // fields still to dump whatever the interval: the switch to or from the cinema
 		void DumpEyes()
@@ -1538,10 +1632,16 @@ namespace pcsx2gs::stereo
 		const std::vector<Touched> touchedL = g_touched;
 		if (g_startOk && endOk && !g_stream.empty())
 		{
+			g_swapped.clear();
 			for (const Touched& t : touchedL)
 			{
-				Store(0, t);
-				Restore(1, t);
+				if (SwapOn())
+					SwapToRight(t);
+				else
+				{
+					Store(0, t);
+					Restore(1, t);
+				}
 			}
 			g_gs_renderer->KamiteLoadState(g_start);
 			g_zNext = ZFitNow(g_zNextA, g_zNextB); // the left pass's whole field: the next field's fallback
@@ -1555,11 +1655,32 @@ namespace pcsx2gs::stereo
 			g_gs_renderer->Flush(GSState::VSYNC);
 			g_replaying = false;
 			g_eye = 0;
-			for (const Touched& t : g_touched)
+			if (SwapOn())
 			{
-				Store(1, t);
-				Restore(0, t);
+				for (const Touched& t : g_touched)
+				{
+					bool was = false;
+					for (const Touched& w : g_swapped)
+						was |= w.bp == t.bp && w.type == t.type;
+					SwapToLeft(t, was);
+				}
+				// Swapped after the left pass but not drawn by the right one: the left picture back all the same.
+				for (const Touched& w : g_swapped)
+				{
+					bool drawn = false;
+					for (const Touched& t : g_touched)
+						drawn |= w.bp == t.bp && w.type == t.type;
+					if (!drawn)
+						SwapToLeft(w, true);
+				}
+				g_swapped.clear();
 			}
+			else
+				for (const Touched& t : g_touched)
+				{
+					Store(1, t);
+					Restore(0, t);
+				}
 			g_gs_renderer->KamiteLoadState(g_end);
 			g_serial.fetch_add(1, std::memory_order_relaxed);
 			std::lock_guard<std::mutex> lock(g_statsMutex);
@@ -1589,11 +1710,22 @@ namespace pcsx2gs::stereo
 		// The eye pictures: each eye's copy of the buffer the display shows now.
 		const GSPrivRegSet* regs = reinterpret_cast<const GSPrivRegSet*>(g_gs_renderer->GetRegsMem());
 		const uint32_t disp = regs->PMODE.EN2 ? regs->DISP[1].DISPFB.FBP : regs->DISP[0].DISPFB.FBP;
-		for (int e = 0; e < 2; e++)
+		if (SwapOn())
 		{
-			auto it = g_store[e].find(Key(disp << 5, GSTextureCache::RenderTarget));
-			g_eyeTex[e] = it != g_store[e].end() ? it->second : nullptr;
+			// The target holds the left eye's picture, the parked texture the right one's.
+			const uint32_t dbw = regs->PMODE.EN2 ? regs->DISP[1].DISPFB.FBW : regs->DISP[0].DISPFB.FBW;
+			GSTextureCache::Target* target = TargetOf({disp << 5, dbw, GSTextureCache::RenderTarget});
+			auto it = g_parked.find(Key(disp << 5, GSTextureCache::RenderTarget));
+			const bool both = target && target->m_texture && it != g_parked.end() && it->second && SameShape(target->m_texture, it->second);
+			g_eyeTex[0] = both ? target->m_texture : nullptr;
+			g_eyeTex[1] = both ? it->second : nullptr;
 		}
+		else
+			for (int e = 0; e < 2; e++)
+			{
+				auto it = g_store[e].find(Key(disp << 5, GSTextureCache::RenderTarget));
+				g_eyeTex[e] = it != g_store[e].end() ? it->second : nullptr;
+			}
 		g_lastFieldWorld = leftWorldField;
 		DumpEyes();
 		g_drawLog = false;
@@ -1664,6 +1796,11 @@ namespace pcsx2gs::stereo
 					g_gs_device->Recycle(kv.second);
 			store.clear();
 		}
+		for (auto& kv : g_parked)
+			if (kv.second && g_gs_device)
+				g_gs_device->Recycle(kv.second);
+		g_parked.clear();
+		g_swapped.clear();
 	}
 
 	GSTexture* EyeTexture(int eye) { return (eye == 0 || eye == 1) ? g_eyeTex[eye] : nullptr; }
