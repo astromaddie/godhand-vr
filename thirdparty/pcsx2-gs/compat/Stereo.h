@@ -148,6 +148,12 @@ namespace pcsx2gs::stereo
 	// Gaze steering (GHR.ini [VR] gaze_foveation, PS2X_VR_GAZE_FOVEATION, on unless 0): while the runtime gives a valid
 	// gaze the full-density region follows it; otherwise the fixed map.
 	bool GazeFoveation();
+	// The wear bench (PS2X_VR_WEAR_BENCH=1, armed through diag.env): every PS2X_VR_WEAR_BENCH_SECONDS (15) the next
+	// foveation lever (off, fixed level 2, gaze level 2, gaze level 3) for a worn A/B, with [vr-perf] logged per
+	// segment. BenchSeconds() is 0 when it's off; Bridge calls BenchNext() at each segment's [vr-perf] line.
+	int BenchSeconds();
+	void BenchNext();
+	const char* BenchLeverName();
 	// GS thread: what an eye's density map is built from this field. tan: the eye's fov tangents (left, right, up,
 	// down); proj: where they land in the frame's GS pixels (the last world draw's scissor middle and half size: pcx - hw
 	// at tan left, pcy - hh at tan up). The falloff: full density within inner degrees of the centre (cx, cy: tangents of

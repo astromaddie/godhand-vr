@@ -747,9 +747,12 @@ namespace
             static uint64_t s_gpuPresents = 0;
             static double s_gpuMs = 0;
             const auto now = std::chrono::steady_clock::now();
-            if (now - s_lastPerf >= std::chrono::seconds(10))
+            const int perfEvery = pcsx2gs::stereo::BenchSeconds() > 0 ? pcsx2gs::stereo::BenchSeconds() : 10;
+            if (now - s_lastPerf >= std::chrono::seconds(perfEvery))
             {
                 s_lastPerf = now;
+                if (pcsx2gs::stereo::BenchSeconds() > 0 && *pcsx2gs::stereo::BenchLeverName())
+                    std::fprintf(stderr, "[vr-bench] segment ended: foveation %s\n", pcsx2gs::stereo::BenchLeverName());
                 pcsx2gs::stereo::xr::Perf p;
                 const pcsx2gs::stereo::Stats st = pcsx2gs::stereo::GetStats();
                 const double gpu = st.gpu_presents > s_gpuPresents ? (st.gpu_ms - s_gpuMs) / (double)(st.gpu_presents - s_gpuPresents) : 0.0;
@@ -763,6 +766,7 @@ namespace
                                  (int)p.should_render, (unsigned long long)p.paced, p.standin_gpu_ms);
                 else
                     std::fprintf(stderr, "[vr-perf] no headset; gpu=%.2fms/present\n", gpu);
+                pcsx2gs::stereo::BenchNext(); // the wear bench's next lever, measured from here to the next line
             }
         }
         {

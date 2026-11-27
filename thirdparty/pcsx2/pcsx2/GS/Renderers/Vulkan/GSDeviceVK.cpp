@@ -6634,7 +6634,8 @@ void GSDeviceVK::DestroyFovMaps()
 
 VkImageView GSDeviceVK::FovMapForDraw(const GSHWDrawConfig& config)
 {
-	if (!m_fov_enabled || m_fov_level <= 0 || !config.rt)
+	const int level = pcsx2gs::stereo::Foveation(); // per draw: the wear bench changes it
+	if (!m_fov_enabled || level <= 0 || !config.rt)
 		return VK_NULL_HANDLE;
 	static auto last_log = std::chrono::steady_clock::now();
 	const auto now = std::chrono::steady_clock::now();
@@ -6705,7 +6706,7 @@ VkImageView GSDeviceVK::FovMapForDraw(const GSHWDrawConfig& config)
 		map = &m_fov_maps.back();
 	}
 	const float want[17] = {f.tan[0], f.tan[1], f.tan[2], f.tan[3], f.proj[0], f.proj[1], f.proj[2], f.proj[3], f.cx, f.cy, f.inner,
-		f.ramp, f.gmax, scale, static_cast<float>(m_fov_level), static_cast<float>(f.state), 0.0f};
+		f.ramp, f.gmax, scale, static_cast<float>(level), static_cast<float>(f.state), 0.0f};
 	bool same = map->has_built;
 	for (int k = 0; k < 4 && same; k++)
 		same = std::fabs(map->built[k] - want[k]) < 1e-3f && std::fabs(map->built[4 + k] - want[4 + k]) < 0.05f;
@@ -6753,7 +6754,7 @@ VkImageView GSDeviceVK::FovMapForDraw(const GSHWDrawConfig& config)
 				std::fprintf(stderr,
 					"[vr-fov] %s eye map %ux%u for %ux%u, level %d, %s: centre %.1f, %.1f degrees, full within %.1f, 1/%.1f past %.1f; "
 					"tangents %.3f %.3f %.3f %.3f; texels 1x1 %u, 2x1 %u, 1x2 %u, 2x2 %u, 4x2 %u, 2x4 %u, 4x4 %u; fragments %.1f%% of the picture's pixels\n",
-					eye ? "right" : "left", map->map_w, map->map_h, map->fb_w, map->fb_h, m_fov_level, states[f.state & 3],
+					eye ? "right" : "left", map->map_w, map->map_h, map->fb_w, map->fb_h, level, states[f.state & 3],
 					std::atan(f.cx) * 57.29578, std::atan(f.cy) * 57.29578, f.inner, f.gmax, f.inner + f.ramp, f.tan[0], f.tan[1], f.tan[2], f.tan[3],
 					count[0][0], count[1][0], count[0][1], count[1][1], count[2][1], count[1][2], count[2][2], shaded);
 			}

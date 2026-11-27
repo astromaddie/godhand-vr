@@ -1998,6 +1998,21 @@ namespace pcsx2gs::stereo
 	uint32_t EyeSerial() { return g_serial.load(std::memory_order_relaxed); }
 	int DrawingEye() { return g_eye; }
 
+	namespace
+	{
+		// The wear bench (PS2X_VR_WEAR_BENCH, a diag.env setting): the lever it has on now, -1 before it starts.
+		std::atomic<int> g_benchLever{-1};
+		struct BenchLeverDef
+		{
+			const char* name;
+			int level;
+			bool gaze;
+		};
+		// Off, round 13's fixed map, and the map that follows the gaze at both falloffs.
+		const BenchLeverDef kBenchLevers[] = {{"off", 0, false}, {"fixed level 2", 2, false}, {"gaze level 2", 2, true}, {"gaze level 3", 3, true}};
+		constexpr int kBenchLeverCount = 4;
+	}
+
 	int Foveation()
 	{
 		static const int level = []() {
@@ -2006,7 +2021,35 @@ namespace pcsx2gs::stereo
 				return 2; // the default (round 13's image check: level 3 coarsened the fighters' legs)
 			return std::clamp(std::atoi(v), 0, 3);
 		}();
-		return level;
+		const int b = g_benchLever.load(std::memory_order_relaxed);
+		return b >= 0 && level > 0 ? kBenchLevers[b].level : level;
+	}
+
+	int BenchSeconds()
+	{
+		static const int secs = []() {
+			const char* v = std::getenv("PS2X_VR_WEAR_BENCH");
+			if (!v || !*v || std::atoi(v) <= 0)
+				return 0;
+			return std::clamp(static_cast<int>(EnvFloat("PS2X_VR_WEAR_BENCH_SECONDS", 15.0f)), 5, 120);
+		}();
+		return secs;
+	}
+
+	void BenchNext()
+	{
+		if (!BenchSeconds() || Foveation() <= 0 && g_benchLever.load() < 0)
+			return;
+		const int next = (g_benchLever.load() + 1) % kBenchLeverCount;
+		g_benchLever.store(next);
+		std::fprintf(stderr, "[vr-bench] segment of %d s from now: foveation %s (level %d, gaze %s)\n", BenchSeconds(), kBenchLevers[next].name,
+			kBenchLevers[next].level, kBenchLevers[next].gaze ? "on" : "off");
+	}
+
+	const char* BenchLeverName()
+	{
+		const int b = g_benchLever.load(std::memory_order_relaxed);
+		return b >= 0 ? kBenchLevers[b].name : "";
 	}
 
 	bool FoveateDraw()
@@ -2026,7 +2069,8 @@ namespace pcsx2gs::stereo
 			const char* v = std::getenv("PS2X_VR_GAZE_FOVEATION");
 			return !(v && *v && std::atoi(v) <= 0);
 		}();
-		return on;
+		const int b = g_benchLever.load(std::memory_order_relaxed);
+		return b >= 0 ? on && kBenchLevers[b].gaze : on;
 	}
 
 	bool FoveaFrame(int eye, Fovea& f)

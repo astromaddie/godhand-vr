@@ -175,6 +175,8 @@ namespace pcsx2gs::stereo::xr
 			PFN_xrCreateVulkanDeviceKHR create_vk_device = nullptr;
 			PFN_xrEnumerateDisplayRefreshRatesFB enumerate_refresh = nullptr;
 			PFN_xrGetDisplayRefreshRateFB get_refresh = nullptr;
+			// XR_KHR_convert_timespec_time (when offered): the runtime's clock now, for the gaze samples' latency in the log.
+			XrResult(XRAPI_PTR* convert_timespec)(XrInstance, const struct timespec*, XrTime*) = nullptr;
 		} a;
 
 		struct Eye
@@ -401,6 +403,9 @@ namespace pcsx2gs::stereo::xr
 			x.has_gaze = gaze_offered && GazeFoveation() && Foveation() > 0;
 			if (x.has_gaze)
 				on.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+			const bool has_timespec = x.has_gaze && offered("XR_KHR_convert_timespec_time");
+			if (has_timespec)
+				on.push_back("XR_KHR_convert_timespec_time");
 			std::fprintf(stderr, "[openxr] %s %s%s\n", XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME, gaze_offered ? "offered" : "not offered",
 				x.has_gaze ? ", enabled for gaze-steered foveation" : gaze_offered ? ", not enabled (gaze_foveation or foveation off)" : ": foveation stays fixed");
 			XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
@@ -416,6 +421,8 @@ namespace pcsx2gs::stereo::xr
 				std::fprintf(stderr, "[openxr] the runtime is missing a function this build uses\n");
 				return false;
 			}
+			if (has_timespec)
+				a.gipa(x.instance, "xrConvertTimespecTimeToTimeKHR", reinterpret_cast<PFN_xrVoidFunction*>(&a.convert_timespec));
 			XrInstanceProperties props{XR_TYPE_INSTANCE_PROPERTIES};
 			a.xrGetInstanceProperties(x.instance, &props);
 			std::fprintf(stderr, "[openxr] runtime %s %u.%u.%u, %u extensions offered, refresh %d\n", props.runtimeName,
@@ -727,6 +734,9 @@ namespace pcsx2gs::stereo::xr
 			// Since the last summary line.
 			uint64_t frames = 0, valid = 0, aged = 0;
 			double age_ms = 0, age_max = 0, log_at = 0;
+			// With XR_KHR_convert_timespec_time: how far ahead the display time is from now, and how old the sample is now.
+			uint64_t timed_now = 0;
+			double ahead_ms = 0, behind_ms = 0;
 		} g_gz;
 
 		// PS2X_VR_GAZE_TEST (diagnostic, environment only): a made-up gaze in place of the tracker's, for unattended runs
@@ -905,7 +915,18 @@ namespace pcsx2gs::stereo::xr
 					Rotate(loc.pose.orientation, f, dir, false);
 					valid = true;
 					if (st.time > 0)
+					{
 						age = static_cast<double>(t - st.time) * 1e-6;
+						timespec ts{};
+						XrTime now_xr = 0;
+						if (a.convert_timespec && clock_gettime(CLOCK_MONOTONIC, &ts) == 0 &&
+							XR_SUCCEEDED(a.convert_timespec(x.instance, &ts, &now_xr)) && now_xr > 0)
+						{
+							z.timed_now++;
+							z.ahead_ms += static_cast<double>(t - now_xr) * 1e-6;
+							z.behind_ms += static_cast<double>(now_xr - st.time) * 1e-6;
+						}
+					}
 				}
 			}
 			if (valid)
@@ -964,12 +985,14 @@ namespace pcsx2gs::stereo::xr
 			if (now - z.log_at > 10.0)
 			{
 				if (z.log_at > 0 && (z.attached || g_gzt.mode))
-					std::fprintf(stderr, "[vr-gaze] last %.0f s: gaze valid in %llu of %llu eye frames%s; sample age %.1f ms average, %.1f max (%llu samples timed)\n",
+					std::fprintf(stderr, "[vr-gaze] last %.0f s: gaze valid in %llu of %llu eye frames%s; sample age %.1f ms average, %.1f max (%llu samples timed): "
+										 "the display time %.1f ms ahead of now, the sample %.1f ms old now (%llu)\n",
 						now - z.log_at, static_cast<unsigned long long>(z.valid), static_cast<unsigned long long>(z.frames),
-						g_gzt.mode ? " (injected)" : "", z.aged ? z.age_ms / z.aged : 0.0, z.age_max, static_cast<unsigned long long>(z.aged));
+						g_gzt.mode ? " (injected)" : "", z.aged ? z.age_ms / z.aged : 0.0, z.age_max, static_cast<unsigned long long>(z.aged),
+						z.timed_now ? z.ahead_ms / z.timed_now : 0.0, z.timed_now ? z.behind_ms / z.timed_now : 0.0, static_cast<unsigned long long>(z.timed_now));
 				z.log_at = now;
-				z.frames = z.valid = z.aged = 0;
-				z.age_ms = z.age_max = 0;
+				z.frames = z.valid = z.aged = z.timed_now = 0;
+				z.age_ms = z.age_max = z.ahead_ms = z.behind_ms = 0;
 			}
 			return g;
 		}
