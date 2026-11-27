@@ -88,6 +88,40 @@ namespace pcsx2gs::stereo
 		float g_steerYaw = 0, g_steerPitch = 0; // the turn camera.cpp gave the camera toward the head
 		bool g_cameraPlayer = true;      // the last camera was the player's (SetCamera)
 		bool g_cameraHeld = false;       // and a game camera held on the player's view (SetCamera)
+		bool g_cameraCut = false;        // and a scenario shot (round 15): a camera cut, the cinema from its first field
+		// Round 15: the same camera on the GS thread, in order with the draws (vr_camera_gs): what a field is rebuilt with.
+		// The game thread sends vr_camera as soon as it builds a camera, and the GS runs a field or more behind it, so the
+		// newest camera at a field's start was often the next frame's: with the camera turned by the head every frame, the
+		// world moved by one frame's head turn in about half of all fields.
+		struct OrderedCamera
+		{
+			bool set = false;
+			float m[16] = {};
+			float yaw = 0, pitch = 0;
+			bool player = true, held = false, cut = false;
+			uint32_t serial = 0;
+		} g_ordered;
+		uint32_t g_fieldOrdered = 0; // g_ordered.serial at the field's start
+		// The camera this field is rebuilt with, and what it is (PrepareEyes).
+		struct FieldCamera
+		{
+			bool set = false, ordered = false, player = true, held = false, cut = false;
+			float m[16] = {};
+			double yaw = 0;
+		} g_fieldCam;
+		// PS2X_VR_STEADY's ring of the game thread's cameras (every vr_camera, newest last): the candidates the measure
+		// tells a field's real camera from.
+		struct RingCamera
+		{
+			uint32_t serial;
+			float m[16];
+			float yaw;
+		};
+		RingCamera g_ring[16] = {};
+		uint32_t g_ringCount = 0;
+		FILE* g_steadyFile = nullptr; // PS2X_VR_STEADY: the measure's trace
+		bool g_steadyOn = false;
+		struct { uint64_t n = 0; double sum = 0, max = 0; } g_menuWarp; // PS2X_VR_STEADY: menu sprites projected in the eyes, this field
 		EyePose g_eyes[2] = {};
 		bool g_eyesSet = false;
 		Gaze g_gaze; // the gaze taken with g_eyes (SetEyes)
@@ -209,6 +243,7 @@ namespace pcsx2gs::stereo
 		std::atomic<bool> g_menuWanted{false};
 		std::atomic<uint32_t> g_recentres{0};
 		bool g_fieldMenu = false;
+		bool g_fieldMenuLayer = false; // and on its own quad layer (round 15): the field's draws stay as the game drew them
 		struct Anchor
 		{
 			double yaw = 0, pos[3] = {};
@@ -426,92 +461,65 @@ namespace pcsx2gs::stereo
 			}
 		}
 
-		// The eyes for the field about to be drawn.
-		void PrepareEyes()
+		// Round 15: which camera a field is rebuilt with. PS2X_VR_CAMERA_IN_ORDER=0 (a test) goes back to the game thread's
+		// newest camera, as before; PS2X_VR_STEADY_AB=<seconds> (a test) switches between the two every that many seconds
+		// (the newest first), for an A/B in one run.
+		bool InOrderNow()
 		{
-			float m[16];
-			bool cameraSet;
-			EyePose eyes[2];
-			bool eyesSet;
-			Gaze gaze;
-			double steerYaw;
-			const Settings set = Current();
+			static const bool on = EnvFloat("PS2X_VR_CAMERA_IN_ORDER", 1.0f) != 0.0f;
+			static const double ab = EnvFloat("PS2X_VR_STEADY_AB", 0.0f);
+			if (!(ab > 0))
+				return on;
+			static const auto t0 = std::chrono::steady_clock::now();
+			const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+			const int now = static_cast<int>(static_cast<long long>(t / ab) % 2);
+			static int was = -1;
+			if (was != now)
 			{
-				std::lock_guard<std::mutex> lock(g_inputMutex);
-				std::memcpy(m, g_cameraM, sizeof(m));
-				cameraSet = g_cameraSet;
-				eyes[0] = g_eyes[0];
-				eyes[1] = g_eyes[1];
-				eyesSet = g_eyesSet;
-				gaze = g_gaze;
-				steerYaw = g_steerYaw;
-				g_fieldCamera = g_cameraSerial;
+				was = now;
+				std::fprintf(stderr, "[vr-steady] fields rebuilt with %s from field %u\n", now ? "the camera in order with the draws" : "the newest camera (before round 15)",
+					g_serial.load(std::memory_order_relaxed) + 1);
 			}
-			const Camera cam = cameraSet ? CameraFromMatrix(m) : Camera{};
-			if (cam.valid)
-				g_cam = cam;
-			const int mode = g_mode.load(std::memory_order_relaxed);
-			if (!eyesSet)
-			{
-				// The flat test's fixed eyes: straight ahead, the IPD apart, PS2X_VR_TAN (default 1: 90 degrees).
-				const float t = std::clamp(EnvFloat("PS2X_VR_TAN", 1.0f), 0.2f, 3.0f);
-				for (int e = 0; e < 2; e++)
-				{
-					eyes[e] = EyePose{{0, 0, 0, 1}, {(e == 0 ? -0.5f : 0.5f) * EyeIpd(), 0, 0}, -t, t, t, -t};
-				}
-			}
-			g_used[0] = eyes[0];
-			g_used[1] = eyes[1];
-			SteerFovea(gaze);
-			// World scale and head translation (settings-standard.md 5): the head's centre moves head_translation times
-			// as far, and both it and the eyes' offsets from it shrink by the world's apparent size.
-			{
-				float c[3];
-				for (int k = 0; k < 3; k++)
-					c[k] = 0.5f * (eyes[0].position[k] + eyes[1].position[k]);
-				const float ws = std::clamp(set.world_scale, 0.1f, 10.0f), ht = std::clamp(set.head_translation, 0.0f, 2.0f);
-				for (int e = 0; e < 2; e++)
-					for (int k = 0; k < 3; k++)
-						eyes[e].position[k] = (c[k] * ht + (eyes[e].position[k] - c[k])) / ws;
-				// The head for a menu's anchor, in leveled game axes (C = diag(1, -1, -1)): its centre, and the yaw of its
-				// forward (-z in OpenXR) about up.
-				double R[9];
-				QuatMatrix(eyes[0].orientation, R);
-				g_head.yaw = std::atan2(-R[2], R[8]);
-				g_head.pos[0] = 0.5 * (eyes[0].position[0] + eyes[1].position[0]);
-				g_head.pos[1] = -0.5 * (eyes[0].position[1] + eyes[1].position[1]);
-				g_head.pos[2] = -0.5 * (eyes[0].position[2] + eyes[1].position[2]);
-			}
+			return now == 1;
+		}
+
+		EyePose g_scaledEyes[2] = {}; // this field's eyes after world scale and head translation (the measure's)
+		double g_worldScale = 1.0;
+
+		// Camera space -> each eye (EyeXf) for a game camera, the turn camera.cpp gave it toward the head, and the eyes
+		// (world-scaled).
+		void BuildEyes(const Camera& cam, double steerYaw, const EyePose eyes[2], const Settings& set, int mode, EyeXf out[2])
+		{
 			for (int e = 0; e < 2; e++)
 			{
-				EyeXf& xf = g_xf[e];
+				EyeXf& xf = out[e];
 				xf = EyeXf{};
 				xf.valid = true; // 2D draws work without a camera; world draws check g_cam
 				if (mode == Identity)
 					continue;
 				// Leveled frame (camera coords, columns): full mode only. World up is +y.
 				double B[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-				if (mode == Full && g_cam.valid)
+				if (mode == Full && cam.valid)
 				{
 					// The base frame, in world: the camera's own (level_pitch off) or leveled onto world up (on), turned
 					// back by the steering camera.cpp applied so the head's turn isn't counted twice. Then into camera
 					// coordinates.
-					Vec3 wr = g_cam.right, wd = g_cam.down, wf = g_cam.fwd;
+					Vec3 wr = cam.right, wd = cam.down, wf = cam.fwd;
 					if (set.level_pitch)
 					{
 						wd = Vec3{0, -1, 0};
-						wf = Unit(Vec3{g_cam.fwd.x, 0, g_cam.fwd.z});
+						wf = Unit(Vec3{cam.fwd.x, 0, cam.fwd.z});
 						if (Dot(wf, wf) < 0.5)
-							wf = Unit(Vec3{-g_cam.down.x, 0, -g_cam.down.z}); // looking straight down: the top of the picture
+							wf = Unit(Vec3{-cam.down.x, 0, -cam.down.z}); // looking straight down: the top of the picture
 						wr = Cross(wd, wf);
 						// keep the camera's handedness: right should agree with the camera's right
-						if (Dot(wr, g_cam.right) < 0)
+						if (Dot(wr, cam.right) < 0)
 							wr = wr * -1.0;
 					}
 					wr = RotY(wr, -steerYaw);
 					wd = RotY(wd, -steerYaw);
 					wf = RotY(wf, -steerYaw);
-					const auto toCam = [](Vec3 w) { return Vec3{Dot(w, g_cam.right), Dot(w, g_cam.down), Dot(w, g_cam.fwd)}; };
+					const auto toCam = [&cam](Vec3 w) { return Vec3{Dot(w, cam.right), Dot(w, cam.down), Dot(w, cam.fwd)}; };
 					const Vec3 cols[3] = {toCam(wr), toCam(wd), toCam(wf)};
 					for (int c = 0; c < 3; c++)
 					{
@@ -556,6 +564,104 @@ namespace pcsx2gs::stereo
 				xf.tu = eyes[e].tan_up;
 				xf.td = eyes[e].tan_down;
 			}
+		}
+
+		// The eyes for the field about to be drawn.
+		void PrepareEyes()
+		{
+			float m[16];
+			bool cameraSet;
+			EyePose eyes[2];
+			bool eyesSet;
+			Gaze gaze;
+			double steerYaw;
+			const Settings set = Current();
+			const bool inOrder = InOrderNow();
+			{
+				std::lock_guard<std::mutex> lock(g_inputMutex);
+				eyes[0] = g_eyes[0];
+				eyes[1] = g_eyes[1];
+				eyesSet = g_eyesSet;
+				gaze = g_gaze;
+				g_fieldCamera = g_cameraSerial;
+				g_fieldOrdered = g_ordered.serial;
+				FieldCamera fc;
+				if (inOrder && g_ordered.set)
+				{
+					fc.set = fc.ordered = true;
+					std::memcpy(fc.m, g_ordered.m, sizeof(fc.m));
+					fc.yaw = g_ordered.yaw;
+					fc.player = g_ordered.player;
+					fc.held = g_ordered.held;
+					fc.cut = g_ordered.cut;
+				}
+				else if (g_cameraSet)
+				{
+					fc.set = true;
+					std::memcpy(fc.m, g_cameraM, sizeof(fc.m));
+					fc.yaw = g_steerYaw;
+					fc.player = g_cameraPlayer;
+					fc.held = g_cameraHeld;
+					fc.cut = g_cameraCut;
+				}
+				// Into and out of a scenario shot the game builds one more frame's draws with the camera it had: the
+				// shot's camera comes in order before the last frame drawn from the player's (round 15's run s2x60, field
+				// 7212: the player's picture with the HUD, rebuilt with the shot's camera). So the field where the kind
+				// of camera changes keeps the last field's camera, and the change shows from the next one.
+				static FieldCamera lastUsed;
+				static bool lagged = false;
+				if (fc.ordered && lastUsed.set && fc.set && fc.cut != lastUsed.cut && !lagged)
+				{
+					fc = lastUsed;
+					lagged = true;
+				}
+				else
+					lagged = false;
+				lastUsed = fc;
+				g_fieldCam = fc;
+				std::memcpy(m, fc.m, sizeof(m));
+				cameraSet = fc.set;
+				steerYaw = fc.yaw;
+			}
+			const Camera cam = cameraSet ? CameraFromMatrix(m) : Camera{};
+			if (cam.valid)
+				g_cam = cam;
+			const int mode = g_mode.load(std::memory_order_relaxed);
+			if (!eyesSet)
+			{
+				// The flat test's fixed eyes: straight ahead, the IPD apart, PS2X_VR_TAN (default 1: 90 degrees).
+				const float t = std::clamp(EnvFloat("PS2X_VR_TAN", 1.0f), 0.2f, 3.0f);
+				for (int e = 0; e < 2; e++)
+				{
+					eyes[e] = EyePose{{0, 0, 0, 1}, {(e == 0 ? -0.5f : 0.5f) * EyeIpd(), 0, 0}, -t, t, t, -t};
+				}
+			}
+			g_used[0] = eyes[0];
+			g_used[1] = eyes[1];
+			SteerFovea(gaze);
+			// World scale and head translation (settings-standard.md 5): the head's centre moves head_translation times
+			// as far, and both it and the eyes' offsets from it shrink by the world's apparent size.
+			{
+				float c[3];
+				for (int k = 0; k < 3; k++)
+					c[k] = 0.5f * (eyes[0].position[k] + eyes[1].position[k]);
+				const float ws = std::clamp(set.world_scale, 0.1f, 10.0f), ht = std::clamp(set.head_translation, 0.0f, 2.0f);
+				for (int e = 0; e < 2; e++)
+					for (int k = 0; k < 3; k++)
+						eyes[e].position[k] = (c[k] * ht + (eyes[e].position[k] - c[k])) / ws;
+				g_scaledEyes[0] = eyes[0];
+				g_scaledEyes[1] = eyes[1];
+				g_worldScale = ws;
+				// The head for a menu's anchor, in leveled game axes (C = diag(1, -1, -1)): its centre, and the yaw of its
+				// forward (-z in OpenXR) about up.
+				double R[9];
+				QuatMatrix(eyes[0].orientation, R);
+				g_head.yaw = std::atan2(-R[2], R[8]);
+				g_head.pos[0] = 0.5 * (eyes[0].position[0] + eyes[1].position[0]);
+				g_head.pos[1] = -0.5 * (eyes[0].position[1] + eyes[1].position[1]);
+				g_head.pos[2] = -0.5 * (eyes[0].position[2] + eyes[1].position[2]);
+			}
+			BuildEyes(g_cam, steerYaw, eyes, set, mode, g_xf);
 		}
 
 		void Touch(uint32_t bp, uint32_t bw, int type)
@@ -989,7 +1095,7 @@ namespace pcsx2gs::stereo
 	bool EyeSeeThrough(float& cx, float& cy, float& rx, float& ry, float& start, float eye[3], float inverse[16], const float centre[3])
 	{
 		// GS thread, inside a draw of this pass: the eye being drawn, the field's camera, the last world draw's frame.
-		if (g_mode.load(std::memory_order_relaxed) != Full || g_fieldCinema || !g_fieldStarted || !g_cam.valid || !g_lastProj.valid)
+		if (g_mode.load(std::memory_order_relaxed) != Full || g_fieldCinema || g_fieldMenuLayer || !g_fieldStarted || !g_cam.valid || !g_lastProj.valid)
 			return false;
 		const EyeXf& xf = g_xf[g_eye];
 		if (!xf.valid || xf.game_projection)
@@ -1107,16 +1213,34 @@ namespace pcsx2gs::stereo
 		return std::isfinite(cx + cy + rx + ry + start);
 	}
 
-	void SetCamera(const float m[16], float steer_yaw, float steer_pitch, bool player, bool held)
+	void SetCamera(const float m[16], float steer_yaw, float steer_pitch, bool player, bool held, bool cut, bool in_order)
 	{
 		std::lock_guard<std::mutex> lock(g_inputMutex);
+		if (in_order)
+		{
+			OrderedCamera& o = g_ordered;
+			std::memcpy(o.m, m, sizeof(o.m));
+			o.yaw = steer_yaw;
+			o.pitch = steer_pitch;
+			o.player = player;
+			o.held = held;
+			o.cut = cut;
+			o.serial++;
+			o.set = true;
+			return;
+		}
 		g_cameraPlayer = player;
 		g_cameraHeld = held;
+		g_cameraCut = cut;
 		std::memcpy(g_cameraM, m, sizeof(g_cameraM));
 		g_cameraSet = true;
 		g_cameraSerial++;
 		g_steerYaw = steer_yaw;
 		g_steerPitch = steer_pitch;
+		RingCamera& r = g_ring[g_ringCount++ % 16u];
+		r.serial = g_cameraSerial;
+		std::memcpy(r.m, m, sizeof(r.m));
+		r.yaw = steer_yaw;
 	}
 
 	bool Steer(float& yaw, float& pitch)
@@ -1152,6 +1276,16 @@ namespace pcsx2gs::stereo
 			return;
 		if (!g_fieldStarted)
 		{
+			static const bool steadyInit = []() {
+				const char* path = std::getenv("PS2X_VR_STEADY");
+				if (path && *path)
+					g_steadyFile = std::fopen(path, "w");
+				g_steadyOn = g_steadyFile != nullptr;
+				if (g_steadyOn)
+					std::fprintf(stderr, "[vr-steady] measuring the world's steadiness into %s" "\n", path);
+				return g_steadyOn;
+			}();
+			(void)steadyInit;
 			g_fieldStarted = true;
 			g_startOk = g_gs_renderer->KamiteSaveState(g_start);
 			g_eye = 0;
@@ -1165,12 +1299,10 @@ namespace pcsx2gs::stereo
 			// Another camera than the player's (the death camera, the Continue screen) is a camera cut: the cinema too,
 			// once it has drawn two fields running (a lone field of another camera between player fields is noise).
 			static uint32_t other = 0;
-			bool otherCamera, heldCamera;
-			{
-				std::lock_guard<std::mutex> lock(g_inputMutex);
-				otherCamera = g_cameraSet && !g_cameraPlayer;
-				heldCamera = g_cameraSet && g_cameraHeld;
-			}
+			// The field's own camera (PrepareEyes: in order with the draws since round 15).
+			const bool otherCamera = g_fieldCam.set && !g_fieldCam.player;
+			const bool heldCamera = g_fieldCam.set && g_fieldCam.held;
+			const bool cutCamera = g_fieldCam.set && g_fieldCam.cut;
 			// Round 9: the game's own camera moves during play (grabs, finishers, the roulette) come as the player's view
 			// (camera.cpp holds them there), so they stay immersive. Logged, and dumped at the start and 40 fields in.
 			{
@@ -1185,7 +1317,18 @@ namespace pcsx2gs::stereo
 					g_dumpForce = std::max<uint32_t>(g_dumpForce, 2);
 			}
 			other = otherCamera ? other + 1u : 0u;
-			const bool cut = g_mode.load(std::memory_order_relaxed) == Full && CinemaOn() && other >= 2;
+			// A scenario shot (round 15: the stronger enemy walking in) is a cut from its first field.
+			const bool cut = g_mode.load(std::memory_order_relaxed) == Full && CinemaOn() && (other >= 2 || cutCamera);
+			static bool wasCut = false;
+			if (cutCamera != wasCut)
+				std::fprintf(stderr, cutCamera ? "[vr] scene: the scenario's camera shot, on the cinema screen from field %u\n" : "[vr] scene: the scenario's shot ended at field %u\n",
+					g_serial.load(std::memory_order_relaxed) + 1);
+			wasCut = cutCamera;
+			// PS2X_VR_DUMP: the shot 30, 60 and 90 fields in as well (the switch dumps its first three).
+			static uint32_t cutFields = 0;
+			cutFields = cutCamera ? cutFields + 1 : 0;
+			if (cutFields == 30 || cutFields == 60 || cutFields == 90)
+				g_dumpForce = std::max<uint32_t>(g_dumpForce, 2);
 			const bool wantedOrCut = wanted || cut;
 			hold = wantedOrCut ? 8u : (hold ? hold - 1u : 0u);
 			const bool cinema = wantedOrCut || hold > 0;
@@ -1213,6 +1356,28 @@ namespace pcsx2gs::stereo
 						skip--;
 				}
 				const bool anchored = menu && anchorOn && !skipping;
+				// Round 15: the menu's own flat picture on a quad layer where it was placed (MenuScene). Before, its
+				// 2D draws were projected onto that plane in each eye, and sprites stay axis-aligned in the GS: with the
+				// head turned the panel came out a rectangle that wasn't the plane's shape, different in each eye and
+				// changing with every turn. PS2X_VR_MENU_LAYER=0 (a test) keeps that; PS2X_VR_MENU_LAYER_AB=<seconds>
+				// switches between the two every that many seconds (the old way first), for before and after in one run.
+				static const bool layerOn = EnvFloat("PS2X_VR_MENU_LAYER", 1.0f) != 0.0f;
+				static const double layerAb = EnvFloat("PS2X_VR_MENU_LAYER_AB", 0.0f);
+				bool layerNow = layerOn;
+				if (layerAb > 0)
+				{
+					static const auto t0 = std::chrono::steady_clock::now();
+					const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+					layerNow = static_cast<long long>(t / layerAb) % 2 == 1;
+					static int was = -1;
+					if (menu && was != (layerNow ? 1 : 0))
+					{
+						was = layerNow ? 1 : 0;
+						std::fprintf(stderr, "[vr-steady] menus %s from field %u\n", layerNow ? "on their own layer" : "projected in the eyes (before round 15)",
+							g_serial.load(std::memory_order_relaxed) + 1);
+					}
+				}
+				g_fieldMenuLayer = anchored && layerNow;
 				if (anchored && (!g_fieldMenu || placedAt != recentres))
 				{
 					g_menu = g_head;
@@ -1227,6 +1392,8 @@ namespace pcsx2gs::stereo
 					std::fprintf(stderr, "[vr] menu: closed from field %u\n", g_serial.load(std::memory_order_relaxed) + 1);
 				g_fieldMenu = anchored;
 				wasMenu = menu;
+				if (g_fieldMenuLayer)
+					g_fieldScene = MenuScene;
 			}
 			g_lastProj.valid = false;
 			static const uint32_t logEvery = static_cast<uint32_t>(EnvFloat("PS2X_VR_DRAWLOG", 0.0f));
@@ -1503,6 +1670,326 @@ namespace pcsx2gs::stereo
 		LogLine(line);
 	}
 
+	namespace
+	{
+		// The world-steadiness measure (PS2X_VR_STEADY=<file>, a test; docs/VR_ARCHITECTURE.md, round 15).
+		//
+		// A field's world vertices come to the GS in the game camera's screen space, and with Q they give the point in that
+		// camera's space exactly. What the eye then shows depends on which camera the field is rebuilt with: the right one
+		// puts a static point where it is in the world for the pose the pair is shown with; any other moves it. So, per
+		// field, the measure finds the camera the field's draws really were built with, among the game thread's last 16
+		// cameras, as the one under which the stage's static geometry lands where it was seen before in the world, and
+		// compares each static point as the eye shows it (the camera the field was rebuilt with) against where it should
+		// be (that real camera), both in the eye's own frame for the pose the pair goes out with: an angle per point.
+		//
+		// Points are matched across fields by what the camera can't change: the draw's texture, its vertex count and the
+		// vertex's own texture coordinates (S/Q, T/Q). Keys seen twice in a field (repeated props) are left out, and a
+		// key whose world position doesn't hold under the best camera (the fighters, anything moving) is dropped.
+		struct SteadySample
+		{
+			uint64_t key;
+			double X, Y, w; // GS pixels, 1/Q
+		};
+		struct SteadyRef
+		{
+			double p[3];
+			uint32_t field;
+			uint16_t good, bad;
+		};
+		std::vector<SteadySample> g_steadySamples;
+		std::unordered_map<uint64_t, SteadyRef> g_steadyRefs;
+		uint32_t g_steadyLost = 0; // fields in a row where no camera fit (a room change: the references go)
+		float g_steadyPrevQ[4] = {0, 0, 0, 1};
+		double g_steadyPrevT = -1;
+		std::mutex g_steadyMutex; // the file: GS thread fields, eye thread layers
+		double SteadyNow()
+		{
+			static const auto t0 = std::chrono::steady_clock::now();
+			return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+		}
+
+		uint64_t SteadyKey(const DrawCtx& d, uint32_t i)
+		{
+			const GSVertex& v = d.verts[i];
+			const double q = v.RGBAQ.Q;
+			const int64_t u = std::llround(v.ST.S / q * 4096.0), t = std::llround(v.ST.T / q * 4096.0);
+			uint64_t h = 1469598103934665603ull;
+			const auto mix = [&h](uint64_t x) {
+				h ^= x;
+				h *= 1099511628211ull;
+				h ^= h >> 29;
+			};
+			mix(d.tex0 & 0x3FFFFFFFFull); // TBP0, TBW, PSM, TW, TH
+			mix(d.nverts);
+			mix(i);
+			mix(static_cast<uint64_t>(u));
+			mix(static_cast<uint64_t>(t));
+			return h;
+		}
+
+		// GS thread, in PrepareDraw for a perspective world draw of the left pass, before it's re-projected.
+		void SteadyCollect(const DrawCtx& d)
+		{
+			if (!g_steadyOn || g_eye != 0 || g_replaying || g_fieldCinema || g_fieldMenuLayer || g_steadySamples.size() >= 900)
+				return;
+			const uint32_t pick[3] = {0, d.nverts / 2, d.nverts ? d.nverts - 1 : 0};
+			for (int k = 0; k < 3 && d.nverts >= 3; k++)
+			{
+				const GSVertex& v = d.verts[pick[k]];
+				const double q = v.RGBAQ.Q;
+				if (!(q > 1e-4) || !std::isfinite(q) || !(1.0 / q < 60.0))
+					continue;
+				g_steadySamples.push_back({SteadyKey(d, pick[k]), v.XYZ.X / 16.0, v.XYZ.Y / 16.0, 1.0 / q});
+			}
+		}
+
+		// A camera's camera-space rows (affine in world: p_c = P [W; 1]) and their inverse.
+		struct CamAffine
+		{
+			bool ok = false;
+			Camera cam;
+			double P[3][4];
+			double inv[3][4]; // W = inv [p_c; 1]
+		};
+		CamAffine Affine(const float* m)
+		{
+			CamAffine a;
+			a.cam = CameraFromMatrix(m);
+			if (!a.cam.valid)
+				return a;
+			const Camera& c = a.cam;
+			double R[4][4];
+			for (int i = 0; i < 4; i++)
+				for (int k = 0; k < 4; k++)
+					R[i][k] = m[k * 4 + i];
+			for (int k = 0; k < 4; k++)
+			{
+				a.P[0][k] = (R[0][k] - c.cx * R[3][k]) / c.fx;
+				a.P[1][k] = (R[1][k] - c.cy * R[3][k]) / c.fy;
+				a.P[2][k] = R[3][k];
+			}
+			double M[16] = {a.P[0][0], a.P[0][1], a.P[0][2], a.P[0][3], a.P[1][0], a.P[1][1], a.P[1][2], a.P[1][3], a.P[2][0], a.P[2][1],
+				a.P[2][2], a.P[2][3], 0, 0, 0, 1};
+			double I[16];
+			if (!Invert4(M, I))
+				return a;
+			for (int i = 0; i < 3; i++)
+				for (int k = 0; k < 4; k++)
+					a.inv[i][k] = I[i * 4 + k];
+			a.ok = true;
+			return a;
+		}
+		void CamPoint(const Camera& c, const SteadySample& s, double pc[3])
+		{
+			pc[0] = (s.X - c.cx) * s.w / c.fx;
+			pc[1] = (s.Y - c.cy) * s.w / c.fy;
+			pc[2] = s.w;
+		}
+		void WorldPoint(const CamAffine& a, const double pc[3], double W[3])
+		{
+			for (int i = 0; i < 3; i++)
+				W[i] = a.inv[i][0] * pc[0] + a.inv[i][1] * pc[1] + a.inv[i][2] * pc[2] + a.inv[i][3];
+		}
+		double Median(std::vector<double>& v)
+		{
+			if (v.empty())
+				return 1e9;
+			std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+			return v[v.size() / 2];
+		}
+
+		// GS thread, at the field's end (left pass done, before the right eye's replay).
+		void SteadyField()
+		{
+			if (!g_steadyOn)
+				return;
+			const uint32_t field = g_serial.load(std::memory_order_relaxed) + 1;
+			const double now = SteadyNow();
+			// The head's turn rate from the pose the field is shown with.
+			double rate = 0;
+			{
+				const float* q = g_used[0].orientation;
+				const double dot = std::fabs(q[0] * g_steadyPrevQ[0] + q[1] * g_steadyPrevQ[1] + q[2] * g_steadyPrevQ[2] + q[3] * g_steadyPrevQ[3]);
+				const double ang = 2.0 * std::acos(std::min(1.0, dot)) * 57.29578;
+				if (g_steadyPrevT >= 0 && now > g_steadyPrevT)
+					rate = ang / (now - g_steadyPrevT);
+				std::memcpy(g_steadyPrevQ, q, sizeof(g_steadyPrevQ));
+				g_steadyPrevT = now;
+			}
+			if (g_menuWarp.n)
+			{
+				std::lock_guard<std::mutex> lock(g_steadyMutex);
+				std::fprintf(g_steadyFile, "M %u %.4f sprites %llu warp %.3f %.3f rate %.1f yaw_off %.1f\n", field, now, static_cast<unsigned long long>(g_menuWarp.n),
+					g_menuWarp.sum / static_cast<double>(g_menuWarp.n), g_menuWarp.max, rate, (g_head.yaw - g_menu.yaw) * 57.29578);
+				g_menuWarp.n = 0;
+				g_menuWarp.sum = g_menuWarp.max = 0;
+			}
+			std::vector<SteadySample> samples;
+			samples.swap(g_steadySamples);
+			if (g_fieldCinema || g_fieldMenuLayer || g_mode.load(std::memory_order_relaxed) != Full || !g_cam.valid)
+				return;
+			// Keys seen once in this field only.
+			std::unordered_map<uint64_t, int> count;
+			for (const SteadySample& s : samples)
+				count[s.key]++;
+			RingCamera ring[16];
+			uint32_t n;
+			{
+				std::lock_guard<std::mutex> lock(g_inputMutex);
+				n = std::min<uint32_t>(g_ringCount, 16u);
+				for (uint32_t i = 0; i < n; i++)
+					ring[i] = g_ring[(g_ringCount - n + i) % 16u];
+			}
+			if (n == 0 || samples.size() < 30)
+				return;
+			// The camera the field was rebuilt with, in the ring (the same matrix), and each candidate's fit.
+			int used = -1;
+			for (uint32_t i = 0; i < n; i++)
+				if (std::memcmp(ring[i].m, g_fieldCam.m, sizeof(ring[i].m)) == 0)
+					used = static_cast<int>(i);
+			CamAffine aff[16];
+			double med[16];
+			int known[16] = {};
+			int best = -1;
+			for (uint32_t c = 0; c < n; c++)
+			{
+				med[c] = 1e9;
+				aff[c] = Affine(ring[c].m);
+				if (!aff[c].ok)
+					continue;
+				std::vector<double> res;
+				for (const SteadySample& s : samples)
+				{
+					if (count[s.key] != 1)
+						continue;
+					auto it = g_steadyRefs.find(s.key);
+					if (it == g_steadyRefs.end() || it->second.bad > 2)
+						continue;
+					double pc[3], W[3];
+					CamPoint(aff[c].cam, s, pc);
+					WorldPoint(aff[c], pc, W);
+					res.push_back(std::sqrt((W[0] - it->second.p[0]) * (W[0] - it->second.p[0]) + (W[1] - it->second.p[1]) * (W[1] - it->second.p[1]) +
+											(W[2] - it->second.p[2]) * (W[2] - it->second.p[2])));
+				}
+				known[c] = static_cast<int>(res.size());
+				med[c] = Median(res);
+				if (known[c] >= 15 && (best < 0 || med[c] < med[best]))
+					best = static_cast<int>(c);
+			}
+			const bool fit = best >= 0 && med[best] < 0.03;
+			if (!fit)
+			{
+				// Nothing known fits (the first field, or a new room): start the references again from the camera the
+				// field was rebuilt with, if that has gone on for a few fields.
+				if (rate < 5.0 && (++g_steadyLost >= 3 || g_steadyRefs.empty()))
+				{
+					g_steadyRefs.clear();
+					g_steadyLost = 0;
+					if (used >= 0 && aff[used].ok)
+						for (const SteadySample& s : samples)
+							if (count[s.key] == 1)
+							{
+								double pc[3], W[3];
+								CamPoint(aff[used].cam, s, pc);
+								WorldPoint(aff[used], pc, W);
+								g_steadyRefs[s.key] = SteadyRef{{W[0], W[1], W[2]}, field, 0, 0};
+							}
+				}
+				std::lock_guard<std::mutex> lock(g_steadyMutex);
+				std::fprintf(g_steadyFile, "F %u %.4f nofit used %d best %d known %d med %.4f rate %.1f\n", field, now, used >= 0 ? static_cast<int>(ring[used].serial) : -1,
+					best >= 0 ? static_cast<int>(ring[best].serial) : -1, best >= 0 ? known[best] : 0, best >= 0 ? med[best] : -1.0, rate);
+				return;
+			}
+			g_steadyLost = 0;
+			// The real camera's eyes for this field's poses, and each static point's angle between as shown and as it should be.
+			const Settings set = Current();
+			EyeXf truth[2];
+			BuildEyes(aff[best].cam, ring[best].yaw, g_scaledEyes, set, Full, truth);
+			std::vector<double> err;
+			for (const SteadySample& s : samples)
+			{
+				if (count[s.key] != 1)
+					continue;
+				double pcT[3], W[3];
+				CamPoint(aff[best].cam, s, pcT);
+				WorldPoint(aff[best], pcT, W);
+				auto it = g_steadyRefs.find(s.key);
+				if (it == g_steadyRefs.end())
+				{
+					g_steadyRefs[s.key] = SteadyRef{{W[0], W[1], W[2]}, field, 1, 0};
+					continue;
+				}
+				SteadyRef& r = it->second;
+				const double d = std::sqrt((W[0] - r.p[0]) * (W[0] - r.p[0]) + (W[1] - r.p[1]) * (W[1] - r.p[1]) + (W[2] - r.p[2]) * (W[2] - r.p[2]));
+				if (d > 0.05)
+				{
+					r.bad++;
+					continue;
+				}
+				r.good = static_cast<uint16_t>(std::min(60000, r.good + 1));
+				if (r.bad > 2)
+					continue;
+				double pcU[3];
+				CamPoint(g_cam, s, pcU); // as PrepareDraw reconstructed it
+				double eU[3], eT[3];
+				Eye(g_xf[0], pcU, eU);
+				Eye(truth[0], pcT, eT);
+				const double nu = std::sqrt(eU[0] * eU[0] + eU[1] * eU[1] + eU[2] * eU[2]), nt = std::sqrt(eT[0] * eT[0] + eT[1] * eT[1] + eT[2] * eT[2]);
+				if (!(nu > 1e-6) || !(nt > 1e-6) || eT[2] <= 0.05)
+					continue;
+				const double c = (eU[0] * eT[0] + eU[1] * eT[1] + eU[2] * eT[2]) / (nu * nt);
+				err.push_back(std::acos(std::clamp(c, -1.0, 1.0)) * 57.29578);
+			}
+			if (g_steadyRefs.size() > 20000) // forget what hasn't been seen lately
+				for (auto it = g_steadyRefs.begin(); it != g_steadyRefs.end();)
+					it = (field - it->second.field > 600) ? g_steadyRefs.erase(it) : std::next(it);
+			double mean = 0, mx = 0, p95 = 0;
+			if (!err.empty())
+			{
+				for (double e : err)
+					mean += e, mx = std::max(mx, e);
+				mean /= static_cast<double>(err.size());
+				std::sort(err.begin(), err.end());
+				p95 = err[std::min(err.size() - 1, static_cast<size_t>(0.95 * static_cast<double>(err.size())))];
+			}
+			std::lock_guard<std::mutex> lock(g_steadyMutex);
+			std::fprintf(g_steadyFile, "F %u %.4f fit used %d best %d ordered %d known %d med_best %.4f med_used %.4f pts %zu err %.4f %.4f %.4f rate %.1f\n", field, now,
+				used >= 0 ? static_cast<int>(ring[used].serial) : -1, static_cast<int>(ring[best].serial), g_fieldCam.ordered ? 1 : 0, known[best], med[best],
+				used >= 0 ? med[used] : -1.0, err.size(), mean, p95, mx, rate);
+		}
+	}
+
+	bool SteadyOn() { return g_steadyOn; }
+
+	void SteadyLayer(uint32_t serial, bool fresh, double, const float orientation[4])
+	{
+		if (!g_steadyOn)
+			return;
+		std::lock_guard<std::mutex> lock(g_steadyMutex);
+		std::fprintf(g_steadyFile, "L %.4f %u %d %.5f %.5f %.5f %.5f\n", SteadyNow(), serial, fresh ? 1 : 0, orientation[0], orientation[1], orientation[2],
+			orientation[3]);
+	}
+
+	MenuQuad FieldMenuQuad()
+	{
+		// The plane the 2D rule projects a menu onto (PrepareDraw): hud_distance ahead of the head where the menu opened,
+		// turned to its yaw, hud_fov tall and 4:3 (the game's 448 lines at the HUD's own fx, fy), here in OpenXR axes.
+		const Settings set = Current();
+		const double D = std::clamp<double>(set.hud_distance, 0.3, 10.0), ws = g_worldScale;
+		const double h = 2.0 * D * std::tan(0.5 * std::clamp<double>(set.hud_fov, 10.0, 120.0) * 3.14159265358979 / 180.0);
+		MenuQuad q;
+		const double s = std::sin(g_menu.yaw), c = std::cos(g_menu.yaw);
+		// g_menu.pos is in leveled game axes (x right, y down, z forward) in the eyes' scaled space; the plane's middle is D
+		// ahead along (sin yaw, 0, cos yaw) there.
+		q.pos[0] = static_cast<float>(ws * (g_menu.pos[0] + D * s));
+		q.pos[1] = static_cast<float>(-ws * g_menu.pos[1]);
+		q.pos[2] = static_cast<float>(-ws * (g_menu.pos[2] + D * c));
+		q.yaw = static_cast<float>(-g_menu.yaw);
+		q.height = static_cast<float>(ws * h);
+		q.width = static_cast<float>(ws * h * 4.0 / 3.0);
+		return q;
+	}
+
 	void PrepareDraw(DrawCtx& d)
 	{
 		g_note[0] = 0;
@@ -1513,6 +2000,13 @@ namespace pcsx2gs::stereo
 		const EyeXf& xf = g_xf[g_eye];
 		if (!xf.valid || !g_fieldStarted)
 			return;
+		// A menu on its own layer (round 15): the field as the game drew it, the same in both eyes.
+		if (g_fieldMenuLayer)
+		{
+			g_stats.draws_flat++;
+			LogDraw(d, "menu-layer");
+			return;
+		}
 		// The scene: a display buffer, or a buffer as wide as the display (God Hand draws its frame at 0xE00 and copies
 		// it to the display at 0). Narrower targets (shadow maps, small effect buffers) are the same in both eyes.
 		if (!IsDisplay(d.frame_fbp, d.dispfb) && !(d.disp_fbw && d.frame_fbw >= d.disp_fbw))
@@ -1609,6 +2103,7 @@ namespace pcsx2gs::stereo
 			g_stats.draws_world++;
 			if (!unitQ)
 			{
+				SteadyCollect(d);
 				g_passWorld++;
 				g_lastProj = Proj{true, pcx, pcy, hw, hh};
 				g_fovProj.valid = true;
@@ -1738,6 +2233,56 @@ namespace pcsx2gs::stereo
 			if (g_fieldCinema) // the cutscene's 2D (letterbox, subtitles) stays where the game drew it: on the screen
 				return;
 			const double D = std::clamp<double>(set.hud_distance, 0.3, 10.0);
+			// PS2X_VR_STEADY: how far a menu's sprites drawn this way are from the plane they stand for. The GS draws a
+			// sprite as the axis-aligned box between its two projected corners; the plane's real corners are elsewhere as
+			// soon as the plane isn't square to the eye. The angle at the worst corner, per sprite.
+			if (g_steadyOn && g_fieldMenu && g_eye == 0 && d.prim_class == GS_SPRITE_CLASS && !xf.game_projection)
+			{
+				const double mx = 0.5 * (xf.tr + xf.tl), my = -0.5 * (xf.tu + xf.td);
+				const auto dir = [&](double sx, double sy, double out[3]) {
+					double ph[3] = {(sx - cam.cx) * D / cam.fx, (sy - cam.cy) * D / cam.fy, D};
+					const double s = std::sin(g_menu.yaw), c = std::cos(g_menu.yaw);
+					const double x = ph[0] * c + ph[2] * s, z = -ph[0] * s + ph[2] * c;
+					ph[0] = x + g_menu.pos[0];
+					ph[1] += g_menu.pos[1];
+					ph[2] = z + g_menu.pos[2];
+					double pc[3];
+					for (int k = 0; k < 3; k++)
+						pc[k] = xf.level[k * 3 + 0] * ph[0] + xf.level[k * 3 + 1] * ph[1] + xf.level[k * 3 + 2] * ph[2];
+					Eye(xf, pc, out);
+				};
+				for (uint32_t i = 0; i + 1 < d.nindices; i += 2)
+				{
+					const GSVertex& a = d.verts[d.indices[i]];
+					const GSVertex& b = d.verts[d.indices[i + 1]];
+					const double ax = a.XYZ.X / 16.0, ay = a.XYZ.Y / 16.0, bx = b.XYZ.X / 16.0, by = b.XYZ.Y / 16.0;
+					double pa[3], pb[3];
+					dir(ax, ay, pa);
+					dir(bx, by, pb);
+					if (!(pa[2] > 0.05) || !(pb[2] > 0.05))
+						continue;
+					// The drawn box: x from one projected corner, y from the other, as tangents of the eye's picture.
+					const double ua = pa[0] / pa[2], va = pa[1] / pa[2], ub = pb[0] / pb[2], vb = pb[1] / pb[2];
+					const double corners[4][2] = {{ax, ay}, {bx, ay}, {ax, by}, {bx, by}};
+					const double drawn[4][2] = {{ua, va}, {ub, va}, {ua, vb}, {ub, vb}};
+					double worst = 0;
+					for (int k = 0; k < 4; k++)
+					{
+						double p[3];
+						dir(corners[k][0], corners[k][1], p);
+						if (!(p[2] > 0.05))
+							continue;
+						const double t[3] = {p[0] / p[2], p[1] / p[2], 1.0}, q[3] = {drawn[k][0], drawn[k][1], 1.0};
+						const double c = (t[0] * q[0] + t[1] * q[1] + 1.0) / (std::sqrt(t[0] * t[0] + t[1] * t[1] + 1.0) * std::sqrt(q[0] * q[0] + q[1] * q[1] + 1.0));
+						worst = std::max(worst, std::acos(std::clamp(c, -1.0, 1.0)) * 57.29578);
+					}
+					g_menuWarp.n++;
+					g_menuWarp.sum += worst;
+					g_menuWarp.max = std::max(g_menuWarp.max, worst);
+				}
+				(void)mx;
+				(void)my;
+			}
 			bad.assign(d.nverts, 0);
 			for (uint32_t i = 0; i < d.nverts; i++)
 			{
@@ -1805,12 +2350,13 @@ namespace pcsx2gs::stereo
 		g_gs_renderer->Flush(GSState::VSYNC);
 		{
 			std::lock_guard<std::mutex> lock(g_inputMutex);
+			std::lock_guard<std::mutex> slock(g_statsMutex);
 			if (g_cameraSerial != g_fieldCamera)
-			{
-				std::lock_guard<std::mutex> slock(g_statsMutex);
 				g_stats.camera_mid_field++;
-			}
+			if (g_ordered.serial != g_fieldOrdered)
+				g_stats.camera_mid_field_in_order++;
 		}
+		SteadyField();
 		if (g_drawLog && g_snapSerial == g_serial.load(std::memory_order_relaxed) && g_snapIndex)
 		{
 			std::fprintf(stderr, "[vr-snap] field %u #%03u: the field's end\n", g_snapSerial, g_snapIndex);
@@ -1955,7 +2501,7 @@ namespace pcsx2gs::stereo
 			const int src[4] = {static_cast<int>(g_frameRect[0] * scale), static_cast<int>(g_frameRect[1] * scale),
 				std::min(static_cast<int>(g_frameRect[2] * scale), g_eyeTex[0]->GetWidth()),
 				std::min(static_cast<int>(g_frameRect[3] * scale), g_eyeTex[0]->GetHeight())};
-			xr::SubmitEyes(g_eyeTex, src, g_used, g_fieldScene);
+			xr::SubmitEyes(g_eyeTex, src, g_used, g_fieldScene, g_serial.load(std::memory_order_relaxed));
 		}
 		g_stream.clear();
 		g_touched.clear();

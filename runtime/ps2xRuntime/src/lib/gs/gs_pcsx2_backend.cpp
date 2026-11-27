@@ -1,6 +1,8 @@
 #include "runtime/gs/gs_pcsx2_backend.h"
 #include "runtime/gs/gs_aspect.h"
 #include "runtime/gs/gs_shader_notice.h"
+#include "runtime/gs/gs_threaded_backend.h"
+#include "runtime/ps2_async_vif.h"
 
 #include <algorithm>
 #include <atomic>
@@ -836,6 +838,19 @@ bool GSPcsx2Backend::SetOption(const char *key, const char *value)
     return true;
 }
 
+bool GSPcsx2Backend::SetOptionInOrder(const char *key, const char *value)
+{
+    if (!g_setOption)
+        return false;
+    std::string k = key ? key : "", v = value ? value : "";
+    ps2x::asyncvif::postInBand([k, v]()
+                               {
+                                   const auto send = [k, v]() { if (g_setOption) g_setOption(k.c_str(), v.c_str()); };
+                                   if (!GSThreadedBackend::PostInOrder(send))
+                                       send(); });
+    return true;
+}
+
 bool GSPcsx2Backend::GetVrView(float *values, uint32_t count)
 {
     return g_vrView && g_vrView(values, count) != 0;
@@ -1270,6 +1285,7 @@ bool GSPcsx2Backend::Active() { return false; }
 void GSPcsx2Backend::SetOsd(const char *, uint32_t, float, const char *) {}
 void GSPcsx2Backend::SetMenu(void *, void *) {}
 bool GSPcsx2Backend::SetOption(const char *, const char *) { return false; }
+bool GSPcsx2Backend::SetOptionInOrder(const char *, const char *) { return false; }
 bool GSPcsx2Backend::GetVrView(float *, uint32_t) { return false; }
 int GSPcsx2Backend::VrControl(int) { return -1; }
 bool GSPcsx2Backend::VrPad(uint32_t *, float *, uint32_t, float, float) { return false; }

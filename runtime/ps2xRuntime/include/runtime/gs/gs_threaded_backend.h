@@ -21,6 +21,9 @@ public:
     static std::unique_ptr<GSRasterBackend> MakeDefault();
     static void SetEnabledByDefault(bool enabled);
     static void SetGpuByDefault(bool enabled);
+    // Runs `function` on the GS worker after everything queued so far (from any producer thread), without waiting.
+    // False when no threaded back end exists (the caller runs it itself).
+    static bool PostInOrder(std::function<void()> function);
 
     void Initialize(uint8_t *vram, uint32_t vramSize) override;
     void Reset() override;
@@ -72,6 +75,7 @@ private:
         RawGif,
         VSync,
         GsReset,
+        Task, // PostInOrder: an owned std::function, run and deleted on the worker
     };
 
     void Enqueue(Op op, const void *payload, uint32_t size);

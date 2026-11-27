@@ -60,6 +60,10 @@ namespace ps2x::asyncvif
     uint32_t currentFbrst();
     ps2x::ByteBuffer takeBuffer();
     void enqueue(PS2Memory &memory, std::vector<Item> &&items);
+    // Runs `function` on the GIF stage thread once the GIF data of every job the EE queued before this call has gone to
+    // the GS front end, and before any queued after it (with no VU worker: at once, on the calling thread). For host
+    // state that has to reach the GS in order with the stream (the VR camera, gs_pcsx2_backend's SetOptionInOrder).
+    void postInBand(std::function<void()> function);
     void sync(PS2Memory &memory);
     void stop(PS2Memory &memory);
 

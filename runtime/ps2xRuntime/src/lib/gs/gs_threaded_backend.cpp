@@ -123,6 +123,21 @@ namespace
     }
 }
 
+namespace
+{
+    std::atomic<GSThreadedBackend *> s_live{nullptr}; // PostInOrder's target
+}
+
+bool GSThreadedBackend::PostInOrder(std::function<void()> function)
+{
+    GSThreadedBackend *live = s_live.load(std::memory_order_acquire);
+    if (!live)
+        return false;
+    auto *owned = new std::function<void()>(std::move(function));
+    live->Enqueue(Op::Task, &owned, sizeof(owned));
+    return true;
+}
+
 GSThreadedBackend::GSThreadedBackend(std::unique_ptr<GSRasterBackend> inner)
     : m_inner(std::move(inner))
 {
@@ -138,10 +153,13 @@ GSThreadedBackend::GSThreadedBackend(std::unique_ptr<GSRasterBackend> inner)
     m_open.reserve(kPublishBytes + 4096u);
     m_worker = std::thread([this]
                            { WorkerLoop(); });
+    s_live.store(this, std::memory_order_release);
 }
 
 GSThreadedBackend::~GSThreadedBackend()
 {
+    GSThreadedBackend *self = this;
+    s_live.compare_exchange_strong(self, nullptr);
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
         m_stop = true;
@@ -421,6 +439,13 @@ void GSThreadedBackend::Execute(const std::vector<uint8_t> &chunk, GSPrimitiveBa
         case Op::Call:
             (*readAt<const std::function<void()> *>(payload))();
             break;
+        case Op::Task:
+        {
+            std::function<void()> *task = readAt<std::function<void()> *>(payload);
+            (*task)();
+            delete task;
+            break;
+        }
         case Op::RawGif:
             // PCSX2's GIF parser loads whole qwords with aligned vector loads; the queue packs records at any byte.
             if ((reinterpret_cast<uintptr_t>(payload) & 15u) != 0u)

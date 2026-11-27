@@ -192,6 +192,8 @@ namespace pcsx2gs::stereo::xr
 			EyePose pose[2];
 			VkFence fence = VK_NULL_HANDLE; // signalled once the copies into the swapchain images are done
 			bool fence_waited = true;
+			uint32_t serial = 0; // the field's (EyeSerial), for PS2X_VR_STEADY's layers
+			MenuQuad menu;       // MenuScene: where the picture goes
 		};
 
 		constexpr int kFadeLevels = 32; // fade cells 1..32: alpha k / 32 (cell 0 unused)
@@ -215,6 +217,8 @@ namespace pcsx2gs::stereo::xr
 			VkQueue queue = VK_NULL_HANDLE;
 			std::thread thread;
 			bool force = false;
+			bool head_path = false; // PS2X_VR_HEAD_PATH: the scripted head of a forced run (HeadPath)
+			double head_path_t0 = -1;
 			float diag_yaw = 0, diag_pitch = 0, swing_deg = 0, swing_s = 0;
 			// Round 9: the test settings this run has (empty: none), and whether the session went focused with them
 			// (someone put the headset on during a test run): the scripted input stops at once and the game quits.
@@ -228,6 +232,8 @@ namespace pcsx2gs::stereo::xr
 			uint64_t pending_counter = 0;
 			EyePose pending_pose[2];
 			int pending_scene = Gameplay;
+			uint32_t pending_serial = 0;
+			MenuQuad pending_menu;
 			// The fade (and the cinema's black surround): a small swapchain of black cells, cell k with alpha k / 32,
 			// filled once. A fade is a quad of one cell over the view; the cinema's surround is a projection layer of
 			// the opaque cell. (SteamVR has no XR_KHR_composition_layer_color_scale_bias.)
@@ -237,6 +243,7 @@ namespace pcsx2gs::stereo::xr
 			// The eye thread's fade state.
 			double black = 0, black_at = 0, switch_at = -1, ending_since = -1;
 			int shown_cinema = -1;
+			int shown_menu = -1;
 			VkFence fences[3] = {};
 			int fence_next = 0;
 			// recentre
@@ -1469,13 +1476,48 @@ namespace pcsx2gs::stereo::xr
 			}
 		}
 
+		// PS2X_VR_HEAD_PATH=1 (round 15, forced runs only): a scripted head for the world-steadiness measure, in a 30 s
+		// cycle from the session's start: 4 s still; 12 s of smooth turning, yaw 40 degrees either way every 4 s (63
+		// degrees a second at the middle) with pitch 12 degrees either way every 5.3 s; 12 s of sharp turns, 0.3 s each
+		// (minimum-jerk, 50 to 80 degrees: 310 to 500 degrees a second at the peak) with 1.2 s held between; 2 s still.
+		// Degrees, yaw left positive, pitch up.
+		void HeadPath(double t, double& yaw, double& pitch)
+		{
+			const double c = std::fmod(std::max(0.0, t), 30.0);
+			yaw = pitch = 0;
+			if (c >= 4.0 && c < 16.0)
+			{
+				const double u = c - 4.0;
+				yaw = 40.0 * std::sin(2.0 * 3.14159265358979 * u / 4.0);
+				pitch = 12.0 * std::sin(2.0 * 3.14159265358979 * u / 5.3);
+			}
+			else if (c >= 16.0 && c < 28.0)
+			{
+				static const double stops[] = {0, 50, -30, 40, -40, 20, -30, 30, 0};
+				const double u = c - 16.0;
+				const int k = std::min(7, static_cast<int>(u / 1.5));
+				const double v = std::clamp((u - 1.5 * k) / 0.3, 0.0, 1.0);
+				const double s = v * v * v * (10.0 - 15.0 * v + 6.0 * v * v);
+				yaw = stops[k] + (stops[k + 1] - stops[k]) * s;
+			}
+		}
+
 		// The synthetic head of a forced (standby) run: yaw about +y and pitch about +x, the eyes the IPD apart.
 		void Synthetic(XrView views[2], double t)
 		{
-			double yaw = x.diag_yaw;
+			double yaw = x.diag_yaw, pitchDeg = x.diag_pitch;
 			if (x.swing_deg > 0 && x.swing_s > 0)
 				yaw += x.swing_deg * std::sin(2.0 * 3.14159265358979 * t / x.swing_s);
-			const double y = yaw * 3.14159265358979 / 180.0, p = x.diag_pitch * 3.14159265358979 / 180.0;
+			if (x.head_path)
+			{
+				if (x.head_path_t0 < 0)
+					x.head_path_t0 = t;
+				double hy, hp;
+				HeadPath(t - x.head_path_t0, hy, hp);
+				yaw += hy;
+				pitchDeg += hp;
+			}
+			const double y = yaw * 3.14159265358979 / 180.0, p = pitchDeg * 3.14159265358979 / 180.0;
 			// q = yaw(y) * pitch(p)
 			const double cy = std::cos(y / 2), sy = std::sin(y / 2), cp = std::cos(p / 2), sp = std::sin(p / 2);
 			const XrQuaternionf q{static_cast<float>(cy * sp), static_cast<float>(sy * cp), static_cast<float>(-sy * sp), static_cast<float>(cy * cp)};
@@ -1696,6 +1738,11 @@ namespace pcsx2gs::stereo::xr
 					gpu_wait = NowS() - g0;
 				}
 				const double held = PacedSubmit();
+				if (SteadyOn())
+				{
+					const float o[4] = {v[0].pose.orientation.x, v[0].pose.orientation.y, v[0].pose.orientation.z, v[0].pose.orientation.w};
+					SteadyLayer(pair.valid ? pair.serial : 0, pair.valid && !pair.fence_waited, NowS(), o);
+				}
 				const double cpu = ThreadS();
 				std::lock_guard<std::mutex> lock(x.perf_mutex);
 				x.frames++;
@@ -1800,12 +1847,13 @@ namespace pcsx2gs::stereo::xr
 				XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
 				XrCompositionLayerProjectionView cv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
 				XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION}, screen{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-				XrCompositionLayerQuad fade{XR_TYPE_COMPOSITION_LAYER_QUAD};
-				const XrCompositionLayerBaseHeader* layers[3] = {};
+				XrCompositionLayerQuad fade{XR_TYPE_COMPOSITION_LAYER_QUAD}, menu{XR_TYPE_COMPOSITION_LAYER_QUAD};
+				const XrCompositionLayerBaseHeader* layers[4] = {};
 				uint32_t layerCount = 0;
 				const bool fadeOk = x.fade_ready.load(std::memory_order_acquire);
 				const auto cell = [](int k) { return XrRect2Di{{k * kFadeCell + kFadeCell / 4, kFadeCell / 4}, {kFadeCell / 2, kFadeCell / 2}}; };
-				const bool cinema = pair.scene != Gameplay && fadeOk;
+				const bool cinema = (pair.scene == CinemaScene || pair.scene == CinemaEnding) && fadeOk;
+				const bool menuLayer = pair.scene == MenuScene && fadeOk;
 				const bool submit = render && pair.valid;
 				if (submit)
 				{
@@ -1816,8 +1864,8 @@ namespace pcsx2gs::stereo::xr
 						pv[e].pose.orientation = {p.orientation[0], p.orientation[1], p.orientation[2], p.orientation[3]};
 						pv[e].pose.position = {p.position[0], p.position[1], p.position[2]};
 						pv[e].fov = {std::atan(p.tan_left), std::atan(p.tan_right), std::atan(p.tan_up), std::atan(p.tan_down)};
-						pv[e].subImage.swapchain = cinema ? x.fade.chain : x.eyes[e].chain;
-						pv[e].subImage.imageRect = cinema ? cell(kFadeLevels) : XrRect2Di{{0, 0}, {static_cast<int32_t>(x.w), static_cast<int32_t>(x.h)}};
+						pv[e].subImage.swapchain = (cinema || menuLayer) ? x.fade.chain : x.eyes[e].chain;
+						pv[e].subImage.imageRect = (cinema || menuLayer) ? cell(kFadeLevels) : XrRect2Di{{0, 0}, {static_cast<int32_t>(x.w), static_cast<int32_t>(x.h)}};
 					}
 					layer.space = x.play;
 					layer.viewCount = 2;
@@ -1862,11 +1910,35 @@ namespace pcsx2gs::stereo::xr
 							std::fprintf(stderr, "[vr] cinema screen: %.2f x %.2f m at %.2f m (%.3f:1)\n", 2 * hw, 2 * hh, c.distance, hw / hh);
 						}
 					}
+					// A full-screen menu (round 15): the game's flat picture on a quad where the menu was placed, over the black
+					// surround, so the compositor draws the plane itself and it holds still in the room whatever the head does.
+					// Both eyes' pictures are the same flat one; the left's is shown.
+					if (menuLayer)
+					{
+						const MenuQuad& q = pair.menu;
+						menu.layerFlags = 0;
+						menu.space = x.play;
+						menu.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+						menu.subImage.swapchain = x.eyes[0].chain;
+						menu.subImage.imageRect = {{0, 0}, {static_cast<int32_t>(x.w), static_cast<int32_t>(x.h)}};
+						menu.pose.orientation = {0, std::sin(0.5f * q.yaw), 0, std::cos(0.5f * q.yaw)};
+						menu.pose.position = {q.pos[0], q.pos[1], q.pos[2]};
+						menu.size = {q.width, q.height};
+						layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&menu);
+						static double logged = -100;
+						if (NowS() - logged > 5 || x.shown_menu != 1)
+						{
+							logged = NowS();
+							std::fprintf(stderr, "[vr] menu layer: %.2f x %.2f m at %.3f %.3f %.3f, turned %.1f deg" "\n", q.width, q.height, q.pos[0], q.pos[1],
+								q.pos[2], q.yaw * 57.2958);
+						}
+					}
+					x.shown_menu = menuLayer ? 1 : 0;
 					// Every change between the cinema and gameplay goes through black: in at once on the switch (the
 					// field's picture is already the new scene's), held 0.08 s, then up over 0.25 s; out over the
 					// cinema's hold before gameplay (CinemaEnding). Darkening is immediate, brightening rate-limited.
 					const double now = NowS();
-					const int isCinema = pair.scene != Gameplay ? 1 : 0;
+					const int isCinema = (pair.scene == CinemaScene || pair.scene == CinemaEnding) ? 1 : 0;
 					if (x.shown_cinema >= 0 && isCinema != x.shown_cinema)
 						x.switch_at = now;
 					x.shown_cinema = isCinema;
@@ -1905,6 +1977,11 @@ namespace pcsx2gs::stereo::xr
 				const double e0 = NowS();
 				Ok(Queued([&] { return a.xrEndFrame(x.session, &ei); }), "xrEndFrame");
 				const double hold = hold_begin + (NowS() - e0);
+				if (SteadyOn())
+				{
+					const float o[4] = {views[0].pose.orientation.x, views[0].pose.orientation.y, views[0].pose.orientation.z, views[0].pose.orientation.w};
+					SteadyLayer(submit ? pair.serial : 0, submit && !pair.fence_waited, NowS(), o);
+				}
 				const double cpu = ThreadS();
 				{
 					std::lock_guard<std::mutex> lock(x.perf_mutex);
@@ -1966,7 +2043,7 @@ namespace pcsx2gs::stereo::xr
 		x.test_settings.clear();
 		x.worn_test = false;
 		for (const char* name : {"PS2X_VR_FORCE_RENDER", "PS2X_VR_FORCE_HZ", "PS2X_VR_PAD_SCRIPT", "PS2X_VR_DUMP", "PS2X_VR_DIAG_YAW",
-				 "PS2X_VR_DIAG_PITCH", "PS2X_VR_DIAG_SWING", "PS2X_VR_GAZE_TEST", "KAMITE_CHEATS", "KAMITE_ROOM_JUMP", "GHR_RUN_SECONDS"})
+				 "PS2X_VR_DIAG_PITCH", "PS2X_VR_DIAG_SWING", "PS2X_VR_GAZE_TEST", "PS2X_VR_HEAD_PATH", "PS2X_VR_STEADY", "KAMITE_CHEATS", "KAMITE_ROOM_JUMP", "GHR_RUN_SECONDS"})
 		{
 			const char* v = std::getenv(name);
 			if (v && *v && std::strcmp(v, "0") != 0)
@@ -1981,6 +2058,10 @@ namespace pcsx2gs::stereo::xr
 		x.diag_yaw = static_cast<float>(std::atof(Env("PS2X_VR_DIAG_YAW", "0")));
 		x.diag_pitch = static_cast<float>(std::atof(Env("PS2X_VR_DIAG_PITCH", "0")));
 		std::sscanf(Env("PS2X_VR_DIAG_SWING", "0:0"), "%f:%f", &x.swing_deg, &x.swing_s);
+		x.head_path = x.force && std::atoi(Env("PS2X_VR_HEAD_PATH", "0")) != 0;
+		x.head_path_t0 = -1;
+		if (x.head_path)
+			std::fprintf(stderr, "[vr] scripted head path (PS2X_VR_HEAD_PATH): 4 s still, 12 s smooth, 12 s sharp turns, 2 s still, repeating" "\n");
 		if (!CreateSession(dev) || !CreateSwapchains())
 		{
 			std::fprintf(stderr, "[openxr] the headset didn't start; the game runs flat\n");
@@ -2102,7 +2183,7 @@ namespace pcsx2gs::stereo::vk
 
 namespace pcsx2gs::stereo::xr
 {
-	void SubmitEyes(GSTexture* const eyes[2], const int src[4], const EyePose used[2], int scene)
+	void SubmitEyes(GSTexture* const eyes[2], const int src[4], const EyePose used[2], int scene, uint32_t serial)
 	{
 		if (!x.session || !x.running || !x.should_render || !eyes[0] || !eyes[1] || !g_gs_device)
 			return;
@@ -2168,6 +2249,9 @@ namespace pcsx2gs::stereo::xr
 		x.pending_pose[0] = used[0];
 		x.pending_pose[1] = used[1];
 		x.pending_scene = scene;
+		x.pending_serial = serial;
+		if (scene == MenuScene)
+			x.pending_menu = FieldMenuQuad();
 		std::lock_guard<std::mutex> lock(x.perf_mutex);
 		x.copy_s += NowS() - t0;
 	}
@@ -2211,6 +2295,8 @@ namespace pcsx2gs::stereo::xr
 			x.pair.pose[1] = used[1];
 			x.pair.fence = fence;
 			x.pair.fence_waited = false;
+			x.pair.serial = x.pending_serial;
+			x.pair.menu = x.pending_menu;
 		}
 		std::lock_guard<std::mutex> lock(x.perf_mutex);
 		x.copy_s += NowS() - t0;
@@ -2257,7 +2343,7 @@ namespace pcsx2gs::stereo::vk
 }
 namespace pcsx2gs::stereo::xr
 {
-	void SubmitEyes(GSTexture* const[2], const int[4], const EyePose[2], int) {}
+	void SubmitEyes(GSTexture* const[2], const int[4], const EyePose[2], int, uint32_t) {}
 	void AfterPresent() {}
 	bool TakePerf(Perf&) { return false; }
 }

@@ -33,6 +33,7 @@ namespace ps2x::asyncvif
             uint32_t mxcsr = 0u;
             uint32_t fbrst = 0u;
             uint32_t tag = 0xFFFFFFFFu; // GifObservers::jobTag at enqueue (gs.bin); none: an idle frame
+            std::function<void()> inband; // postInBand: runs on the GIF stage, in order with the GIF data
         };
 
         std::atomic<ListedObserver> s_listedObserver{nullptr};
@@ -50,6 +51,8 @@ namespace ps2x::asyncvif
         {
             std::vector<uint8_t> data;
             std::vector<GifPacketRef> packets;
+            // postInBand calls, each run just before the packet at its index (packets.size(): after the last one)
+            std::vector<std::pair<uint32_t, std::function<void()>>> marks;
         };
 
         struct GifStage
@@ -70,7 +73,7 @@ namespace ps2x::asyncvif
 
         void publishGif(GifStage &stage)
         {
-            if (stage.current.packets.empty())
+            if (stage.current.packets.empty() && stage.current.marks.empty())
                 return;
             GifChunk next;
             {
@@ -89,6 +92,7 @@ namespace ps2x::asyncvif
             stage.current = std::move(next);
             stage.current.data.clear();
             stage.current.packets.clear();
+            stage.current.marks.clear();
         }
 
         struct Worker
@@ -185,13 +189,20 @@ namespace ps2x::asyncvif
                 }
                 stage.idleCv.notify_all();
                 traceEvent('g', static_cast<uint32_t>(chunk.packets.size()));
-                for (const GifPacketRef &packet : chunk.packets)
+                size_t mark = 0u;
+                for (size_t i = 0; i < chunk.packets.size(); ++i)
                 {
+                    const GifPacketRef &packet = chunk.packets[i];
+                    for (; mark < chunk.marks.size() && chunk.marks[mark].first <= i; ++mark)
+                        chunk.marks[mark].second();
                     _mm_setcsr(packet.mxcsr);
                     g_gsTracePath = packet.path;
                     if (s_gifProcessor)
                         s_gifProcessor(chunk.data.data() + packet.offset, packet.size);
                 }
+                for (; mark < chunk.marks.size(); ++mark)
+                    chunk.marks[mark].second();
+                chunk.marks.clear();
                 g_gsTracePath = -1;
                 traceEvent('G');
                 {
@@ -259,6 +270,8 @@ namespace ps2x::asyncvif
                             listedObserver(item.listed, item.data.data(), item.data.size(), 1);
                 if (const GifObservers *gifObservers = s_gifObservers.load(std::memory_order_acquire))
                     gifObservers->jobEnd(job.tag);
+                if (job.inband)
+                    worker.gif.current.marks.emplace_back(static_cast<uint32_t>(worker.gif.current.packets.size()), std::move(job.inband));
                 if (s_vu1ReaderReady.load(std::memory_order_acquire))
                     s_vu1Completed.store(s_vu1CycleReader(), std::memory_order_release);
                 publishGif(worker.gif);
@@ -463,6 +476,26 @@ namespace ps2x::asyncvif
         ps2x::ByteBuffer buffer = std::move(worker->spare.back());
         worker->spare.pop_back();
         return buffer;
+    }
+
+    void postInBand(std::function<void()> function)
+    {
+        Worker *worker = s_worker;
+        if (!worker || t_onWorker || t_onGifStage)
+        {
+            function(); // no VU worker: the EE's GIF data reaches the GS in program order already
+            return;
+        }
+        Job job;
+        job.mxcsr = _mm_getcsr();
+        job.inband = std::move(function);
+        {
+            std::unique_lock<std::mutex> lock(worker->mutex);
+            worker->idleCv.wait(lock, [&]
+                                { return worker->jobs.size() < kMaxQueuedJobs; });
+            worker->jobs.push_back(std::move(job));
+        }
+        worker->workCv.notify_one();
     }
 
     void enqueue(PS2Memory &memory, std::vector<Item> &&items)

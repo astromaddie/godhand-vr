@@ -47,7 +47,11 @@ namespace pcsx2gs::stereo
 	// death camera, the Continue screen; such fields go on the cinema screen like cutscenes).
 	// held: another camera of the game's (a grab, a finisher, the roulette) built on the player camera's inputs by
 	// camera.cpp (round 9): drawn as the player's, logged and dumped as a held scene.
-	void SetCamera(const float m[16], float steer_yaw = 0.0f, float steer_pitch = 0.0f, bool player = true, bool held = false);
+	// cut: the scenario's shot (round 15), a camera cut put on the cinema from its first field.
+	// in_order: the GS thread's copy (vr_camera_gs, in order with the draws: what fields are rebuilt with); otherwise the
+	// game thread's newest camera (what steering is worked out against).
+	void SetCamera(const float m[16], float steer_yaw = 0.0f, float steer_pitch = 0.0f, bool player = true, bool held = false, bool cut = false,
+		bool in_order = false);
 	// Any thread: where the head looks relative to the game camera's own heading, for camera.cpp to turn the camera
 	// there (yaw, pitch; radians). False without a headset or a camera.
 	bool Steer(float& yaw, float& pitch);
@@ -77,7 +81,23 @@ namespace pcsx2gs::stereo
 		Gameplay = 0,
 		CinemaScene = 1,
 		CinemaEnding = 2,
+		MenuScene = 3, // a full-screen menu (round 15): the game's flat picture on a quad layer where the menu was placed
 	};
+	// Where a menu field's picture goes (MenuScene), in the recentred space (OpenXR axes, metres): the quad's centre, its
+	// turn about +y (radians) and its size.
+	struct MenuQuad
+	{
+		float pos[3] = {0, 0, -1.5f};
+		float yaw = 0;
+		float width = 2.31f, height = 1.73f;
+	};
+	MenuQuad FieldMenuQuad(); // GS thread, for the field being submitted
+
+	// The world-steadiness measure (PS2X_VR_STEADY=<file>, a test): per field, how far the world as shown sits from where
+	// it should be for the pose it's shown with, from the stage's static geometry (docs/VR_ARCHITECTURE.md). The eye
+	// thread adds each layer: which field's pair it showed (0: none).
+	bool SteadyOn();
+	void SteadyLayer(uint32_t serial, bool fresh, double t, const float orientation[4]);
 
 	// GSRendererHW::ApplySeeThrough through Bridge's GetSeeThrough, in Full mode: the see-through oval for the eye
 	// being drawn. In: the oval as the game gives it (flat screen centre, radii in GS pixels, the distance where hiding
@@ -173,6 +193,7 @@ namespace pcsx2gs::stereo
 	{
 		uint64_t fields, replayed, skipped, draws_world, draws_hud, draws_flat, tris_dropped, copies, swaps;
 		uint64_t camera_mid_field; // fields whose camera changed while their stream came in
+		uint64_t camera_mid_field_in_order; // the same for the camera that comes in order with the draws (round 15)
 		double replay_ms;
 		double gpu_ms; uint64_t gpu_presents; // GPU time per present (both eyes and the copies), from PCSX2's timer
 	};
@@ -208,7 +229,7 @@ namespace pcsx2gs::stereo
 		// GS thread, at the field's end: each eye's picture (src: the frame's part of it, in texels) into the
 		// swapchains, shown with the poses it was drawn for.
 		// scene: what they show (Scene); in the cinema they go on the screen as a projection layer of their own.
-		void SubmitEyes(GSTexture* const eyes[2], const int src[4], const EyePose used[2], int scene);
+		void SubmitEyes(GSTexture* const eyes[2], const int src[4], const EyePose used[2], int scene, uint32_t serial = 0);
 		void AfterPresent(); // GS thread, after GSvsync: the eye images go back to the runtime once submitted
 		// The eye thread's [vr-perf] numbers since the last call (any thread).
 		struct Perf
