@@ -316,7 +316,8 @@ over the file), and both the camera hooks and the GS read those.
 | `cinema_width` | 3.6 | Metres wide |
 | `cinema_aspect` | auto | The screen's shape: `auto` follows the game's picture (16:9 with AspectRatio 16:9), or `4:3`, `16:9`, a number |
 | `game_cameras` | player | `player`: the game's own camera moves during play (grabs, finishers, the roulette, death) keep the player's view. `cinema`: on the cinema screen, as in rounds 6 to 8 |
-| `foveation` | 2 | Shading density across each eye's world pass (round 13). `0` off. `1` never below the middle's angular density (at 4x that changes nothing, see below). `2` down to half of it past 30 to 50 degrees off the eye's axis. `3` down to a quarter past 25 to 50 degrees: it coarsens the fighters' legs, so don't |
+| `foveation` | 2 | Shading density across each eye's world pass (round 13). `0` off. `1` never below the middle's angular density (at 4x that changes nothing, see below). `2` down to half of it past 30 to 50 degrees off the eye's axis, or 8 to 24 degrees off the gaze. `3` down to a quarter past 25 to 50 degrees off the axis (it coarsens the fighters' legs where you look) or 8 to 24 off the gaze |
+| `gaze_foveation` | 1 | Round 14: the full-density region follows the eyes while the runtime gives a valid gaze (`XR_EXT_eye_gaze_interaction`), with the fixed map as the fallback. `0` keeps the fixed map |
 
 None of them is written to GHR.ini unless the user adds it. Before round 9 `cutscenes`, `cinema_distance` and
 `cinema_width` were only read from the environment; now all of these come from the ini too.
@@ -357,6 +358,58 @@ the middle's (y likewise), so about 3.4 times in the corners. That's the room fo
   eye is the exact reference picture. `[vr-fov]` lines log each map (texel counts by fragment size, the share of
   fragments left) and every 20 s the foveated draw count.
 
+## Foveation that follows the eyes (round 14, 2026-11-27)
+
+Round 13's map sat on each eye's axis, so it had to keep the whole middle 30 degrees dense. Now the dense region sits
+where the wearer looks, and the fixed map is only used while there's no gaze.
+
+- Gaze: `XR_EXT_eye_gaze_interaction` is enabled at instance creation when the runtime offers it and `gaze_foveation`
+  and `foveation` are on (`[openxr] XR_EXT_eye_gaze_interaction offered, enabled ...`, then the system's
+  `supportsEyeGazeInteraction`, which SteamVR on the Frame says yes to). Its own action set (one pose action on
+  `/user/eyes_ext/input/gaze_ext/pose`, profile `/interaction_profiles/ext/eye_gaze_interaction`) is attached in the
+  same `xrAttachSessionActionSets` call as the controllers' and synced with them, and an action space is made for the
+  pose.
+- Timing: on every eye frame, right after the eye views are located for the predicted display time, the gaze space is
+  located in the same space for the same time. A sample counts only with the orientation valid and tracked bits. The
+  views and the gaze go to the GS together (`SetEyes(eyes, &gaze)`), so a field's gaze is the one sampled with the
+  poses it's drawn with, for the display time those poses are for.
+- Into each eye: the gaze direction (the pose's -z) is rotated into each eye's own frame and becomes tangents of that
+  eye's picture, the same tangents the layer shows the picture over. Vergence is ignored: both eyes take the gaze ray's
+  direction, not a point at a depth. For something 0.5 m away that puts each eye's centre about 4 degrees off, which
+  is inside the full-density region.
+- Light noise filtering on the eye thread: each sample moves the filtered gaze 0.6 of the way to it, and jumps over
+  4 degrees (saccades) are taken at once.
+- Steering, once a field on the GS thread (`stereo::SteerFovea`): the centre trails the gaze on a 2 degree leash
+  (`PS2X_VR_GAZE_LEASH`). It stays put while the gaze is within the leash and moves only as far as it must when the
+  gaze leaves it. A lost gaze holds the centre for 0.3 s (`PS2X_VR_GAZE_HOLD`, blinks), then eases back to the fixed
+  map over 0.5 s (`PS2X_VR_GAZE_EASE`). A gaze coming back puts the centre on it at once, which only coarsens bins the
+  eye isn't on.
+- The falloff: full density within 8 degrees of the centre (`PS2X_VR_GAZE_INNER`), then linearly down to half
+  (`foveation` 2) or a quarter (3) of the middle's angular density over the next 16 degrees (`PS2X_VR_GAZE_RAMP`), on
+  top of the planar picture's own excess toward its edges as in round 13. So it goes full, 2x2, then 4x4 at level 3,
+  never full straight to a quarter. The fixed map is round 13's.
+- Snapping to Turnip's bins: the map only counts at the bin middles (576x608 at 4x, 576x576 at 5x), so each texel
+  takes the finest value within half a bin (288x304 target pixels), and a texel turns coarser only once the full
+  region plus 3 degrees (`PS2X_VR_FOVEATION_HYST`) no longer reaches it. A gaze resting near a bin edge doesn't flip
+  the bin from field to field. In practice the full region is the bin the gaze is in plus any the 8 degrees reach
+  into, 1 to 4 bins.
+- Rewriting the map, not `VK_EXT_fragment_density_map_offset`. Turnip has the offset extension, but with it the bins
+  slide, which adds a bin row and column and drops the fast store for non-subsampled images (ours are, since PCSX2
+  samples its targets). Every attachment of the pass would also need the offset flag (every GS target) and the pass
+  `vkCmdEndRenderPass2`, and the coarse blocks' grid would move with every gaze change, shimmering in the periphery. A
+  rewritten map keeps the grid fixed and costs 0.4 to 0.9 ms of CPU a rebuild.
+- The rewrite: Turnip reads the map on the CPU in `vkCmdEndRenderPass` (`tu_cmd_render_tiles` calls
+  `tu_calc_tile_config`, Mesa's `tu_cmd_buffer.cc`), GMEM passes included. Each map has two images; a changed map goes
+  into the one no open pass uses, and switching views ends the pass that had the other. Maps are rebuilt only when the
+  centre, the shape or the frame changes.
+- Menus, cinema and the HUD stay full density as before (`stereo::FoveateDraw`).
+- With the headset on (4x, level 2): the gaze is valid in every eye frame, the centre mostly within 8 degrees of the
+  eye's axis, and the map is rebuilt about 7 times a second (0.43 ms each). Each sample is 53 to 65 ms older than the
+  display time it's located for (82 ms at most). That's counted from the sample's own time (`XrEyeGazeSampleTimeEXT`),
+  so locating it for a later field time would only make it bigger; the time asked for is already the display time
+  the field's poses are for. The 10 s `[vr-gaze]` line now splits the age into how far ahead that display time is and
+  how old the sample is right now (`XR_KHR_convert_timespec_time`), so a worn run shows how much is the tracker.
+
 ## Known limits of reconstruction
 
 - The game culls and clips to its own frustum. With the head-steered 120 degree camera the eyes are covered in the
@@ -381,7 +434,21 @@ the middle's (y likewise), so about 3.4 times in the corners. That's the room fo
 
 - `PS2X_VR_STEREO`: `0` off (default), `identity` (both eyes the game's own view: the replay purity gate, left and
   right must match pixel for pixel), `ipd` (the game's view and fov with the eyes 64 mm apart), `1` full.
-- `PS2X_VR_DUMP=<dir>` with `PS2X_VR_DUMP_EVERY=<fields>`: both eye pictures as BMP.
+- `PS2X_VR_DUMP=<dir>` with `PS2X_VR_DUMP_EVERY=<fields>`: both eye pictures as BMP. `[vr-dump]` lines give each dumped
+  field's fovea (state, centre per eye, shape).
+- `PS2X_VR_GAZE_TEST` (environment only, a test setting): a made-up gaze for unattended runs. `<x>,<y>` degrees right
+  and up, `wander[:<ax>,<ay>[:<dwell>]]` (fixations at pseudo-random points, saccade jumps, 0.3 degrees of jitter),
+  `sweep[:<ax>,<ay>[:<period>]]`, `off`, or `file:<path>` to read one of those from a file whenever it changes.
+  `PS2X_VR_GAZE_TEST_DROP=<at>:<for>,...` makes it invalid for those windows (seconds from the session start).
+  Tunables: `PS2X_VR_GAZE_INNER` (8), `PS2X_VR_GAZE_RAMP` (16), `PS2X_VR_GAZE_LEASH` (2), `PS2X_VR_GAZE_HOLD` (0.3),
+  `PS2X_VR_GAZE_EASE` (0.5), `PS2X_VR_FOVEATION_HYST` (3) and `PS2X_VR_FOVEATION_REACH` (`288,304`). `[vr-gaze]` lines:
+  validity changes, every 10 s the share of valid eye frames and the samples' age, every 20 s the fields in each
+  steering state; `[vr-fov]` adds the map builds' CPU time and the average share of fragments.
+- `PS2X_VR_WEAR_BENCH=1` (through the one-shot `diag.env`, never the play folder): a worn A/B. Every
+  `PS2X_VR_WEAR_BENCH_SECONDS` (15) the foveation lever moves on (off, fixed level 2, gaze level 2, gaze level 3) and
+  `[vr-perf]` is logged on the same boundaries, after a `[vr-bench] segment ended: foveation ...` line naming what
+  that stretch had.
+- `PS2X_VR_DUMP_TRIGGER_FIELDS=<n>`: the trigger file dumps that many fields in a row (default 2).
 - `PS2X_VR_DRAWLOG=<n>`: every draw of every n-th replayed field and the rule it got (`[vr-draw]` in the log). Since
   round 12 those fields also log PCSX2's Vulkan side (`[vr-rp]`): each render pass begun (size, targets, whether it
   starts with a clear), each HW draw (targets, depth test and write, blending, barriers) and each stretch copy, so a
@@ -648,8 +715,48 @@ round 12's c3 failed in. Traced runs (b4, f4a, f4b) carry the trace's own cost.
   5.6 to 6.5 ms of each field's 16.7 spare. 5x doesn't come close (lowest second 54%), so 6x and the 60 FPS steps
   weren't run: 3x at 60 already dropped to 80% in round 12, and 60 FPS doubles the world pass.
 
+## Measured (2026-11-27, round 14: foveation that follows the eyes)
+
+Forced-render runs in standby (round 11's method, injected gaze where named). They never miss a display frame, so they
+say nothing about whether a resolution holds worn: round 13's 4x passed this way and jittered on the head. Read them
+for game speed, regressions, pictures and relative GPU cost only.
+
+| Run | Build, foveation, gaze | Internal | Game FPS | Speed | Seconds under 95% | Skipped | GPU ms/present | GPU in the fight |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| p5a | round 14, level 3, wander +-35/30 degrees | 5x | 29.9 (25) | 99.7% (82) | 4 of 185 | 0 | 12.9 (11.4 to 15.1) | 63 to 67 C |
+| p5w | same, fixed gaze at a 4-bin corner (-20, -18), back to back | 5x | 30.0 (29) | 100.0% (96) | 0 of 185 | 0 | 12.4 (11.1 to 13.6) | 67 to 66 C |
+| p5b | same as p5a, back to back | 5x | 29.9 (26) | 99.7% (86) | 3 of 185 | 0 | 13.6 (11.8 to 14.8) | 65 to 76 C |
+| p5c | p5a with full within 6 degrees, a quarter past 18 | 5x | 29.9 (22) | 99.7% (71) | 3 of 185 | 0 | 13.1 (11.4 to 15.1) | 68 to 69 C |
+| r3s | round 13 (shipped), level 2, no gaze | 3x | 30.0 (29) | 100.0% (100) | 0 of 218 | 0 | 6.0 (4.9 to 7.0) | 54 to 59 C |
+| r3g | round 14, level 2, no gaze (the fixed map) | 3x | 30.0 (28) | 100.0% (100) | 0 of 218 | 0 | 6.2 (5.0 to 7.4) | 53 to 57 C |
+
+- With the gaze wandering the dense bins cover 25% of the picture's pixels on average at 5x and level 3 (round 13's
+  fixed level 2: 71%). Map rebuilds take 0.8 ms on the GS thread, about 10 a second with the wander.
+- Exact A/B (identity mode, left eye foveated, 5x, level 3, Turnip trace in 10 s slices): with the gaze in the middle
+  the left world pass costs 44% of the right one's, 55 to 60% with it at the lower left edge (more full bins there),
+  and round 13's fixed map at level 3 about 68%.
+- Picture (`abgaze.py` on those dumps): within 16 degrees of the gaze 0 pixels differ from the full eye, in the middle
+  and at the lower left edge; the 1:1 crops at the gaze are the same picture. The blockiness map shows the full bins
+  where the gaze is and nowhere else, and six consecutive fields of a sweeping gaze keep the same full bins (no flicker
+  at the bin edges). Resampled to 20 pixels a degree, 1.8% of pixels differ by more than 8 levels, almost all of it
+  the quarter-density periphery (stair-steps on fingers 40 degrees below a gaze in the middle).
+- After the gaze goes (injected `off`): 9 fields held, 16 easing, then the fixed map.
+- 5x doesn't hold even here with the gaze wandering: 3 or 4 short dips a run to 71 to 86%, worst frames 62 to 89 ms,
+  where the fixed gaze run had none. A smaller full region (p5c) didn't help.
+- The 3x pair (r3s, r3g) is the regression check for the build that ships: the title, the opening cutscene and its
+  cinema switches are the same picture pixel for pixel, the cutscene's slow stretch is the same (down to 76 to 78% for
+  4 s in both), the fight holds 100% with the lowest second 100% in both, and the pause menu looks the same.
+- The intro cutscene: Turnip's trace at 4x has the GPU busy 930 to 994 ms a second for about 20 s, almost all of it in
+  small 512x448 passes (about 1,150 a second at 0.6 ms each). That's the game's depth of field reading the upscaled
+  frame into its native-size buffer in 8 strips per eye per field, each strip a native-scaling hazard copy. Caching
+  those copies within a field (reused 240 to 300 of every 2,000) changed nothing (47.7 ms a present against 47.6), so
+  it was dropped. `PostEffects=off` (no native scaling) at 4x keeps the stretch at 30 FPS with 7 to 11 ms a present.
+
 ## Known defects
 
+- The intro cutscene's depth of field with `PostEffects=upscaled` costs 47 ms of GPU a present at 4x and 93 at 5x
+  (9 and 5 FPS for about 20 s), and dips to about 77% for a few seconds at 3x. It was the same in round 13's build.
+  `PostEffects=off` keeps that stretch at 30 FPS at 4x (7 to 11 ms a present), but it's a look change, so it's open.
 - The scenario's shots during play (0x463580, the stronger enemy walking in) hold the player's own view, so the
   enemy's entrance happens off to the side or behind you. Showing the shot itself is open (the user's call).
 - A held view follows the fighters' middle, so after a throw the view drifts a metre or two toward where the body
@@ -704,5 +811,6 @@ round 12's c3 failed in. Traced runs (b4, f4a, f4b) carry the trace's own cost.
 | Window-only FXAA skipped with a headset session | vr-gpu, 2026-11-27 | Turnip trace: the 1.2 ms full-res pass after each Merge gone | |
 | Frame-end depth fill as a deferred depth clear | vr-gpu, 2026-11-27 | copy pass 1.8 to 0.75 ms an eye at 4x; identity L/R with the change in one eye: single edge pixels only | |
 | Same see-through oval in both eyes of a field | vr-gpu, 2026-11-27 | scenario hold's first field: no one-eye dither (h2, h3) against round 11's h1 | |
+| Foveation follows the gaze (`XR_EXT_eye_gaze_interaction`, leash, hold, ease, two map images) | vr-gaze, 2026-11-27 | identity A/B at 5x with an injected gaze: 0 differing pixels within 16 degrees of it, middle and lower left edge; dense bins steady over 6 consecutive fields of a sweeping gaze; world pass 44% of the unfoveated one (gaze in the middle, level 3) | gaze valid in every eye frame worn (4x), samples 53 to 65 ms old |
 | World pass foveated (level 2, fragment density map) | vr-fov, 2026-11-27 | identity A/B: world pass 19% less GPU, middle 30 degrees identical, 0.1 to 0.3% of pixels differ at 20 px/degree; 4x/30 holds back to back (m4b, m4c) | |
 | Held eye clear of what's right at it | vr-gpu, 2026-11-27 | dissolve within 1 m from the hold's second field (h4 at 3 m: wall and bench beside the eye gone in both eyes); band 0.9 to 7.8% of the lower half | |
