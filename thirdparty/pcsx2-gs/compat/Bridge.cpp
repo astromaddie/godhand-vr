@@ -733,11 +733,12 @@ namespace
             {
                 s_lastFields = s.fields;
                 std::fprintf(stderr, "[pcsx2-gs] stereo: fields %llu replayed %llu skipped %llu, draws world %llu hud %llu flat %llu, "
-                             "dropped %llu, copies %llu, swaps %llu, replay %.2f ms per replayed field, camera mid-field %llu\n",
+                             "dropped %llu, copies %llu, swaps %llu, replay %.2f ms per replayed field, camera mid-field %llu (in order %llu)\n",
                              (unsigned long long)s.fields, (unsigned long long)s.replayed, (unsigned long long)s.skipped,
                              (unsigned long long)s.draws_world, (unsigned long long)s.draws_hud, (unsigned long long)s.draws_flat,
                              (unsigned long long)s.tris_dropped, (unsigned long long)s.copies, (unsigned long long)s.swaps,
-                             s.replayed ? s.replay_ms / (double)s.replayed : 0.0, (unsigned long long)s.camera_mid_field);
+                             s.replayed ? s.replay_ms / (double)s.replayed : 0.0, (unsigned long long)s.camera_mid_field,
+                             (unsigned long long)s.camera_mid_field_in_order);
             }
             // The headset's line (settings-standard.md 8), every 10 s: eye frames a second, missed display frames,
             // frames with a layer, fresh pairs shown, xrWaitFrame's wait, the eye fence wait and the eye thread's CPU
@@ -1101,7 +1102,10 @@ PCSX2GS_EXPORT void pcsx2gs_set_option(const char *key, const char *value)
         pcsx2gs::g_seeThroughOn.store(on, std::memory_order_relaxed);
         return;
     }
-    if (std::strcmp(key, "vr_camera") == 0) // VR stereo: the game camera's world-to-screen matrix, 16 floats
+    // VR stereo: the game camera's world-to-screen matrix, 16 floats. vr_camera comes from the game thread as soon as the
+    // camera is built (for steering); vr_camera_gs is the same camera on the GS thread, in order with the draws (round 15).
+    const bool inOrder = std::strcmp(key, "vr_camera_gs") == 0;
+    if (inOrder || std::strcmp(key, "vr_camera") == 0)
     {
         float m[16];
         const char *at = value;
@@ -1126,7 +1130,8 @@ PCSX2GS_EXPORT void pcsx2gs_set_option(const char *key, const char *value)
             at = end;
         }
         // 2: another camera camera.cpp built on the player camera's inputs (a grab or a finisher held on the player's view)
-        pcsx2gs::stereo::SetCamera(m, steer[0], steer[1], steer[2] != 0.0f, steer[2] == 2.0f);
+        // 3: the scenario's shot (round 15), a camera cut: the cinema from its first field
+        pcsx2gs::stereo::SetCamera(m, steer[0], steer[1], steer[2] == 1.0f || steer[2] == 2.0f, steer[2] == 2.0f, steer[2] == 3.0f, inOrder);
         return;
     }
     if (std::strcmp(key, "vr_scene") == 0) // VR: "1" while the game plays a cutscene or a movie (camera.cpp)

@@ -429,6 +429,28 @@ setting for that shortcut before trusting `frame.sh pad` there.
   round. At 3x it matches round 13's build in the unattended regression pair: same title and cutscene pictures, same
   cutscene speed, the fight at 100% in both. Whether a higher resolution holds now is for the wear bench.
 
+### Round 15 (2026-11-27): steady head turns, the pause menu, the enemy's entrance
+
+- The jitter on every head turn was the camera. The GS rebuilt each field with the newest camera the game thread had
+  sent, but it runs behind the game, so at 60 FPS that was usually the next frame's camera. The camera turns with the
+  head every frame, so in those fields the world moved by one frame's head turn. Now camera.cpp also sends the camera
+  in order with the draws (through the VU worker and the GIF stage, then a task on the GS worker), and fields are
+  rebuilt with that. With a scripted head path and a measure of where the stage's static geometry shows against where
+  it should be: 1.15 degrees mean and 4.7 at the 95th while turning at 2x/60 before, 3.8 and 9.0 on fast turns, and
+  0.000 after. 3x/60 the same. At 3x/30 the old camera was right in 99% of fields in these runs; it goes wrong when
+  the GS falls behind, which a heavy load does.
+- The pause menu warped because its pieces were 2D projected onto the menu's plane in each eye, and the GS keeps
+  sprites axis-aligned: with the head turned they landed off the plane, by 1.5 degrees at 25 degrees off and over 20
+  at 55. Full-screen menus are now the game's flat picture on a quad layer at the same place and size, so the
+  compositor draws the plane. The map screen after a room change goes the same way and loses the live world round it.
+- The stronger enemy's entrance (the scenario's camera, 0x463580) goes on the cinema screen with the cutscene fades,
+  then back to play. Grabs, suplexes and the roulette keep their hold.
+- `docs/VR_ARCHITECTURE.md` has the measure (`PS2X_VR_STEADY`, `PS2X_VR_HEAD_PATH`) and the numbers.
+- The installed build is this round's (GHR c265f272, libpcsx2gs 47a23d13), at the play folder's `InternalResolution=3`
+  and `Fps60=0`; its GHR.ini wasn't touched. Against round 14's at 3x/30 the regression pair has the same speed (100%,
+  lowest second 100%) and the same title and cutscene pictures; the pause menu is the same picture with the head
+  straight.
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws

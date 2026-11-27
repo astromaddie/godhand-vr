@@ -38,6 +38,10 @@ public:
     // Any thread: an option the DLL changes while running (pcsx2gs_set_option, e.g. "dof" "0"); false = this DLL
     // does not have it.
     static bool SetOption(const char *key, const char *value);
+    // EE thread: the same, but delivered on the GS thread in order with the GIF data: after everything the game kicked
+    // before this call and before anything it kicks after (the VR camera: a field is rebuilt with the camera its own
+    // draws were built with, not whichever one the game thread sent last). False = this DLL does not have options.
+    static bool SetOptionInOrder(const char *key, const char *value);
     // VR (PS2X_VR_STEREO): the head as the headset saw it last, relative to the recentred view: yaw (radians, left
     // positive), pitch (radians, up positive). False without a headset.
     static bool GetVrView(float *values, uint32_t count);

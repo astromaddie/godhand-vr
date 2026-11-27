@@ -1,6 +1,6 @@
 # God Hand VR: architecture
 
-2026-11-27 (round 12). Current state of the VR work on the Steam Frame. Chronology goes in `docs/STEAM_FRAME.md`.
+2026-11-27 (round 15). Current state of the VR work on the Steam Frame. Chronology goes in `docs/STEAM_FRAME.md`.
 
 ## The probe facts
 
@@ -78,6 +78,7 @@ Per-draw rules, decided in `GSState::FlushPrim` before the GS looks at the verti
 | Full-screen 2D draws (fades, clears) | Unchanged, except a target's clear (its first full-screen draw of the pass, no blending, alpha 0), which becomes black with alpha 0x80. Each field opens with a clear in the fog teal; on the PS2 the world or a full-screen picture covers every pixel after it, in an eye it doesn't (outside the game camera's view, round a menu on the HUD plane, round the cinema screen), and those pixels came out teal. The game's own fades blend or come later in the pass and are left alone |
 | Other 2D draws into a display buffer (HUD, text, menus, the title) | On a plane `hud_distance` ahead of the leveled view, `hud_fov` tall, projected per eye. It has its own size, so the wide VR game fov doesn't stretch the HUD |
 | Any draw in a cinema field (below) | World and billboards: the game's own view and projection from an eye 32 mm to the side, in the GS frame as flat, shifted 32 mm along the screen. 2D: as the game drew it. The eye thread puts the frame on the cinema screen |
+| Any draw in a full-screen menu field (round 15) | As the game drew it, the same in both eyes. The eye thread shows the left picture on a quad layer where the menu was placed (`MenuScene`): `hud_distance` ahead of the head as it opened, turned to its yaw, `hud_fov` tall and 4:3, the plane the 2D rule used, over a black projection layer. Drawn the old way, a menu's sprites stayed axis-aligned in each eye while the plane they stood for turned: up to 1.5 degrees off at its corners with the head 25 degrees from the menu, 21 at 55 degrees, pieces overlapping, different in each eye |
 
 The camera's intrinsics and orientation come from `km_cam_matrix` once per camera update (`vr_camera` option). The
 GS draws a frame after the EE built it, so the intrinsics can be a frame old while the fov eases between
@@ -101,10 +102,23 @@ exploring and fighting; the error is the eased step of one frame.
 - The turn goes to the GS with the camera's matrix (`vr_camera`: 16 floats, then yaw and pitch). The reconstruction's
   base frame is the camera's, leveled onto world up and turned back by that yaw, so the head's turn isn't counted
   twice; the eyes are that frame times the head's pose. Cutscene and other cameras aren't turned.
-- The camera reaches the GS on another thread than the GIF data, so the GS takes the camera at a field's first GIF
-  record and counts fields where a new one came in before the field ended (`camera mid-field` in the log). In
-  gameplay that's 6 to 46 fields out of 4,000 to 7,000. It's high only in the title and cutscenes, where several
-  cameras update.
+- The camera reaches the GS in order with the draws (round 15). camera.cpp sends each camera twice: `vr_camera` at
+  once from the game thread (what steering is worked out against: the newest heading) and `vr_camera_gs` through
+  `GSPcsx2Backend::SetOptionInOrder`. That one rides the game's own GIF pipeline: an empty job on the VU worker
+  (`ps2x::asyncvif::postInBand`) puts a mark in the GIF stage's stream after every job the game kicked before the
+  camera was built, the GIF thread runs it there, and it queues a task on the GS worker (`GSThreadedBackend::PostInOrder`)
+  behind the GIF data already queued. So the GS sets it after the draws kicked before that camera and before the ones
+  kicked after. A field is rebuilt with the in-order camera current at its first GIF record.
+- Before round 15 the GS took the game thread's newest camera at a field's first GIF record. The GS runs a field or
+  more behind the game, so that was usually the next frame's camera, and with the camera turned by the head every
+  frame each turn moved the world by one frame's turn: 1.2 degrees on average and 4.7 at the 95th percentile while
+  turning, 3.8 and 9.0 on fast turns, at 2x and 60 FPS (Measured, round 15). That was the head-turn jitter.
+- `camera mid-field` in the log counts fields where a newer camera came in before the field ended; `(in order N)` the
+  same for the in-order camera. Both are high in every run, worn or forced, 30 or 60 FPS, and that's expected: the
+  game builds the next frame's camera before the field ends, so the in-order camera changes at almost every field's
+  tail, after its draws (17,750 of 19,500 fields in run s2x60), and the newest one in about a quarter to a half of
+  fields (4,452 of 19,500 in s2x60; the user's 2x/60 session 1,711 of 6,900; round 14's forced 3x/30 9,131 of
+  19,200). Until round 15 these docs said 6 to 46 of 4,000 to 7,000 in gameplay; no recent run matches that.
 - `world_scale` shrinks the eyes' positions (head centre and offsets) by the apparent size; `head_translation` scales
   the head centre's movement.
 - Each eye's asymmetric fov tangents map onto the whole GS frame (512x448 or 640x448 at the internal scale); that
@@ -249,10 +263,16 @@ comes back. A pause someone else set meanwhile is left alone. Forced-render runs
   10 to 40 degrees either side, at its height and 0.6 m under) hit collision; if no spot before the 1.2 m floor clears,
   it stays where it was (`PS2X_VR_HOLD_NEAR=0` turns this off). The first update's log line says what it did
   (`near the eye clear`, `blocked, in 2.10 -> 1.60`, `blocked, kept`).
-- The scenario's shots (0x463580) hold the player camera's own eye and look exactly as it left them. The player's
-  view can't frame an enemy walking in 20 m away, and the game placed that eye clear of the walls; round 9's eye aimed
-  at Gene sat behind a wall and showed open ground. The wearer sees Gene and can turn to the street. Showing the shot
-  itself needs the game's own eye (a jump of 20 m, so a fade) and is the user's call.
+- The scenario's shots (0x463580, round 15) go on the cinema screen like a cutscene: the game's own camera, with the
+  cinema's fade through black in and out, then gameplay again. camera.cpp doesn't hold that camera
+  (`vrScenarioShot`: the camera, a stage playing, VR on) and sends it from its first update marked 3, a cut; the GS
+  puts a field rebuilt with it on the cinema at once instead of after two fields. The game draws one more frame from
+  the camera it had when it switches into or out of the shot (run s2x60's field 7212: the player's picture, HUD and
+  all, under the shot's camera), so the field where the kind of camera changes keeps the last field's camera and the
+  change shows from the next. The log says `[vr] scene: the scenario's camera shot, on the cinema screen from field N`
+  and `the scenario's shot ended at field N`; `PS2X_VR_DUMP` dumps the shot's first three fields and 30, 60 and 90 in.
+  Rounds 9 to 14 held these shots on the player's own view, so the wearer saw Gene and not the entrance (the user's
+  round 14 wear). `PS2X_VR_SCENARIO_SHOTS=hold` (a test) keeps that. The parts camera (0x463970) keeps its hold.
 - No see-through oval round Gene during a hold: with it on, a fence, a boardwalk or a low wall just below and in front
   of the eye dissolved into a band across the lower half of the eye (round 9's b7, round 10's a1, a4 and a5: 24 to 96%
   of the lower half). Since round 12 a hold sends an oval over the whole view instead, hiding only scenery within 1 m
@@ -499,6 +519,24 @@ where the wearer looks, and the fixed map is only used while there's no gaze.
 - `[vr] see-through eye N field F`: the flat oval and the eye's (centre from the frame's middle, radii, hiding
   distance), every 600 fields, every 30 with `PS2X_VR_DUMP`.
 - `PS2X_VR_PTRACE=1` lets a sampler outside the game's container attach (Yama's ptrace scope 1).
+- Round 15's steadiness measure (`PS2X_VR_STEADY=<file>`, a test; see Measured, round 15). Per field it finds the
+  camera the field's draws were really built with, among the game thread's last 16 cameras, as the one under which the
+  stage's static geometry lands where it was seen before in the world (points matched across fields by the draw's
+  texture, vertex count and the vertex's own S/Q, T/Q; a key seen twice in a field is left out, one whose world
+  position doesn't hold is dropped, and the references start again after a room change). Then each static point as the
+  eye shows it (the camera the field was rebuilt with) against where it should be (the real camera), both in the eye's
+  frame for the pose the pair goes out with: an angle per point, written per field as `F` lines (mean, 95th and max of
+  the field's points, the head's turn rate). The eye thread writes an `L` line per eye frame with the field it showed,
+  so per-layer numbers count each field once per frame it was shown. In menu fields drawn the old way, `M` lines give
+  each sprite's worst corner against the plane it stands for. `tools/steam_frame/vr_steady.py <run dir>` makes the tables from a run's `shots/steady.txt`.
+- `PS2X_VR_HEAD_PATH=1` (forced runs only): a scripted head in a 30 s cycle from the session's start, driving
+  everything a real pose drives (steering, the eyes, the layer, a menu's placing): 4 s still, 12 s of smooth turning
+  (yaw 40 degrees either way every 4 s, 63 degrees a second at the middle, pitch 12 degrees every 5.3 s), 12 s of sharp
+  turns of 50 to 80 degrees in 0.3 s each (310 to 500 degrees a second at the peak) with 1.2 s held between, 2 s still.
+- `PS2X_VR_CAMERA_IN_ORDER=0` rebuilds fields with the newest camera as before round 15; `PS2X_VR_STEADY_AB=<s>`
+  switches between that and the in-order camera every s seconds (the old way first) for an A/B in one run, logged as
+  `[vr-steady] fields rebuilt with ...`. `PS2X_VR_MENU_LAYER=0` puts menus back in the eyes;
+  `PS2X_VR_MENU_LAYER_AB=<s>` switches likewise (`[vr-steady] menus ...`).
 - `PS2X_VR_MENU_ANCHOR=0` keeps full-screen menus on the gameplay HUD's plane; `PS2X_VR_MENU_ANCHOR_SKIP=<n>` leaves
   the first n openings there, for before and after dumps in one run. `[vr] menu: placed at yaw ...` logs each placing.
 - Test runs and a wearer (round 9): a run with any of `PS2X_VR_FORCE_RENDER`, `PS2X_VR_FORCE_HZ`, `PS2X_VR_PAD_SCRIPT`,
@@ -752,13 +790,61 @@ for game speed, regressions, pictures and relative GPU cost only.
   those copies within a field (reused 240 to 300 of every 2,000) changed nothing (47.7 ms a present against 47.6), so
   it was dropped. `PostEffects=off` (no native scaling) at 4x keeps the stretch at 30 FPS with 7 to 11 ms a present.
 
+## Measured (2026-11-27, round 15: steady head turns)
+
+Forced-render runs in standby with the scripted head (`PS2X_VR_HEAD_PATH=1`) and the steadiness measure
+(`PS2X_VR_STEADY`), eyes paced at 72 Hz as worn (`PS2X_VR_FORCE_HZ=72`), Stage 1: the street with Gene idle, then the
+fight driven by the pad script, then the pause. Each run switched every 10 s between rebuilding fields with the newest
+camera (rounds 1 to 14) and the camera in order with the draws (`PS2X_VR_STEADY_AB=10`), so before and after share
+the run, the head path and the load. The error is the angle between a static point of the stage as the eye shows it
+and where it should be for the pose the pair goes out with, counted once per eye frame that showed the field. Turning
+means the head moved over 5 degrees a second at that field; fast is over 100.
+
+The world's error while the head turns, degrees, per eye frame (mean / 95th / max), and the fields whose camera was
+the right one:
+
+| Run | Internal x FPS | Before: turning | Before: fast | Right camera before | After: turning | After: fast | Right camera after |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| s2x60 | 2x, 60 | 1.15 / 4.71 / 51.6 | 3.75 / 8.98 / 51.6 | 9% | 0.000 / 0.000 / 0.003 | 0.000 / 0.000 / 0.002 | 99% |
+| s3x60 | 3x, 60 | 0.88 / 4.22 / 38.6 | 2.96 / 9.52 / 38.6 | 38% | 0.000 / 0.000 / 0.004 | 0.000 / 0.000 / 0.000 | 99% |
+| s3x30 | 3x, 30 | 0.007 / 0.000 / 2.67 | 0.000 / 0.000 / 0.000 | 99% | 0.000 / 0.000 / 0.003 | 0.000 / 0.000 / 0.000 | 100% |
+
+With the head still both are 0 (means 0.000 to 0.017; the newest camera's rare large maxima are camera changes).
+
+| Run | Game FPS | Speed | Seconds under 95% | Skipped | GPU ms/present | Eye frames a second |
+| --- | --- | --- | --- | --- | --- | --- |
+| s2x60 | 60.0 (56) | 100.0% (98) | 0 of 220 | 0 | 6.9 (3.2 to 8.8) | 68.7 to 69.5 |
+| s3x60 | 59.5 (48) | 99.2% (80) | 12 of 219 | 0 | 11.7 (3.8 to 18.9) | 33.8 to 69.5 |
+| s3x30 | 30.0 (28) | 100.0% (99) | 0 of 218 | 0 | 6.0 (2.6 to 7.7) | 68.5 to 69.5 |
+
+- At 60 FPS the newest camera was one frame ahead of the draws in 90% (2x) and 59% (3x) of the fields while turning,
+  so the world moved by one frame's head turn in those fields and not in the others: the jitter. At 30 FPS in these
+  runs the GS kept up and the newest camera was right in 99% of fields; it goes wrong whenever the GS falls a field
+  behind, which is what a heavy load does (the user's 4x/30 wear missed frames). The in-order camera doesn't depend on
+  the GS keeping up.
+- The measure on the old way at the user's 2x/60 shows the defect plainly: errors that follow the head's turn rate,
+  up to 9 degrees at the 95th on fast turns, and none with the head still.
+- The time and GPU numbers are the same for both cameras: the choice changes nothing but which matrix a field uses.
+  3x at 60 FPS still dips to 80% at its worst second (round 12's f1 too).
+- Menus drawn the old way (`M` lines): each sprite's worst corner was 0.4 to 0.9 degrees off on average and 21 to 32
+  degrees at most, with the head 55 to 90 degrees off the menu; 1.5 degrees at 25 degrees off for the pause panel. On
+  the layer the compositor draws the plane, so the pause menu holds still in the room
+  (round 15's `evidence/pause-before-after.png`: the old eye picture with the plane's real outline, and the layer
+  composited for the same head).
+- The entrance (0x463580): on the cinema from its second field at 2x/60, 3x/30 and 3x/60, with the dumps showing the
+  stronger enemy coming out of the pub's door 30 fields in, and gameplay again after the cinema's 8-field hold.
+- Regression pair at 3x/30 (round 14's installed build against this one, the same scripted route without the head
+  path, eyes paced at 90 Hz): game 30.0 FPS and 100.0% with the lowest second 100% in both, GPU 7.6 and 5.4 ms a
+  present, 0 skipped fields. The cinema switches of the title and the opening cutscene (fields 77 to 79, 188 to 190,
+  630, 2369) are the same pictures pixel for pixel; dumps later in the cutscene differ only by the game's timing (a
+  frame of animation, the loading text's glow), as gameplay started one field apart. The pause menu with the head
+  straight is the same picture at the same place and size.
+
 ## Known defects
 
 - The intro cutscene's depth of field with `PostEffects=upscaled` costs 47 ms of GPU a present at 4x and 93 at 5x
   (9 and 5 FPS for about 20 s), and dips to about 77% for a few seconds at 3x. It was the same in round 13's build.
   `PostEffects=off` keeps that stretch at 30 FPS at 4x (7 to 11 ms a present), but it's a look change, so it's open.
-- The scenario's shots during play (0x463580, the stronger enemy walking in) hold the player's own view, so the
-  enemy's entrance happens off to the side or behind you. Showing the shot itself is open (the user's call).
 - A held view follows the fighters' middle, so after a throw the view drifts a metre or two toward where the body
   landed, and an enemy walking past the eye can fill part of it (the hold's dissolve takes scenery only). Something right at the held eye still shows on the hold's first field; the dissolve starts on the second.
 - The title is sometimes a 4:3 menu frame to the port (`hud_layout.cpp` pillarboxes it), so its cinema screen flips
@@ -769,10 +855,14 @@ for game speed, regressions, pictures and relative GPU cost only.
 - The see-through oval's dither outside the oval (the `SeeThroughWall` share of an opened wall) reads as banded
   horizontal stripes. Round 7 put the flat game's own dump beside the eye at 1:1: the flat picture has the same bands,
   so it's the game's look and stays.
-- The pause menu and the other full-screen menus sit on a plane 60 degrees tall at 1.5 m, placed where the head looks
-  when they open (round 7). The pause menu's picture (8-bit, uploaded by the game to 0x3800 every field: the panel over
-  brick) is the whole flat screen, so nothing of the game's is missing, but there's no frozen world round it. The map
-  screen after a room change has the live world round it instead (the game keeps drawing the room under the map).
+- The pause menu and the other full-screen menus are the game's flat picture on a quad layer 60 degrees tall at 1.5 m,
+  placed where the head looks when they open (round 15; round 7 placed them, round 15 put them on a layer). Round 7's
+  menus had the live world round them where the game drew one (the map screen after a room change); on the layer the
+  surround is black, as the pause menu's always was. The pause menu's picture (8-bit, uploaded by the game to 0x3800
+  every field: the panel over brick) is the whole flat screen, so nothing of the game's is missing.
+- The gameplay HUD (the life gauge, the radar) is still 2D projected onto its plane in each eye, so its sprites have
+  the same axis-aligned error the menus had. Its pieces are small, so the error is smaller than a full-screen panel's,
+  but I haven't measured it. It could go on its own layer the same way.
 - The large hard-edged dark patches on the ground in Stage 1's fight are the buildings' own shadows. The identity
   dumps (the flat camera through the same pipeline) show the same hard shadows.
 - The Stage 1 load drops to about 72% speed for 5 to 8 seconds on a fresh install while the stage's shaders compile
@@ -814,3 +904,6 @@ for game speed, regressions, pictures and relative GPU cost only.
 | Foveation follows the gaze (`XR_EXT_eye_gaze_interaction`, leash, hold, ease, two map images) | vr-gaze, 2026-11-27 | identity A/B at 5x with an injected gaze: 0 differing pixels within 16 degrees of it, middle and lower left edge; dense bins steady over 6 consecutive fields of a sweeping gaze; world pass 44% of the unfoveated one (gaze in the middle, level 3) | gaze valid in every eye frame worn (4x), samples 53 to 65 ms old |
 | World pass foveated (level 2, fragment density map) | vr-fov, 2026-11-27 | identity A/B: world pass 19% less GPU, middle 30 degrees identical, 0.1 to 0.3% of pixels differ at 20 px/degree; 4x/30 holds back to back (m4b, m4c) | |
 | Held eye clear of what's right at it | vr-gpu, 2026-11-27 | dissolve within 1 m from the hold's second field (h4 at 3 m: wall and bench beside the eye gone in both eyes); band 0.9 to 7.8% of the lower half | |
+| Fields rebuilt with the camera in order with the draws | vr-steady, 2026-11-27 | steadiness measure with a scripted head, before and after in one run: turning error 1.15 / 4.71 degrees (mean / 95th) to 0.000 at 2x/60, 0.88 / 4.22 to 0.000 at 3x/60, right camera 99% | |
+| Full-screen menus on a quad layer | vr-steady, 2026-11-27 | old sprites off their plane by up to 21 to 32 degrees at 55 to 90 degrees off; pause dumps with the plane's outline and the layer composited at the same head | |
+| Scenario shots (the entrance) on the cinema | vr-steady, 2026-11-27 | `[vr] scene: the scenario's camera shot` in three runs; dumps 30 fields in show the enemy coming out of the door; gameplay after the 8-field hold | |

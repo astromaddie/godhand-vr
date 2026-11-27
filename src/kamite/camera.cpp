@@ -658,6 +658,8 @@ namespace kamite
             }
         }
 
+        bool vrScenarioShot(const uint8_t *rdram, uint32_t camera);
+
         // 0x1388F0 (cCamera_update, lui at,0x4233 after MtxMultiply; s4 = the camera)
         void cameraMatrixReady(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
         {
@@ -672,8 +674,11 @@ namespace kamite
                 const char *v = std::getenv("PS2X_VR_STEREO");
                 return v && *v && std::strcmp(v, "0") != 0;
             }();
+            // Round 15: the scenario's shots (0x463580) go to the GS from their first update, marked 3 (a camera cut: the
+            // cinema from that field on).
+            const bool scenario = s_vr && vrScenarioShot(rdram, camera & PS2_RAM_MASK);
             if (s_vr && camera >= 0x100000u && camera < PS2_RDRAM_SIZE - 0x1000u &&
-                (camera == g_playerCamera.load(std::memory_order_relaxed) || (camera & PS2_RAM_MASK) == g_vrHeld ||
+                (camera == g_playerCamera.load(std::memory_order_relaxed) || (camera & PS2_RAM_MASK) == g_vrHeld || scenario ||
                  steadyMs() - g_playerCameraMs.load(std::memory_order_relaxed) > 100))
             {
                 float vm[16];
@@ -684,8 +689,14 @@ namespace kamite
                     at += std::snprintf(text + at, sizeof(text) - at, "%.9g ", vm[i]);
                 const bool steered = (camera & PS2_RAM_MASK) == g_vrSteered;
                 std::snprintf(text + at, sizeof(text) - at, "%.9g %.9g %d", steered ? g_vrSteerYaw : 0.0f, steered ? g_vrSteerPitch : 0.0f,
-                              (camera & PS2_RAM_MASK) == g_vrHeld ? 2 : camera == g_playerCamera.load(std::memory_order_relaxed) ? 1 : 0);
+                              (camera & PS2_RAM_MASK) == g_vrHeld ? 2 : camera == g_playerCamera.load(std::memory_order_relaxed) ? 1 : scenario ? 3 : 0);
+                // The newest camera, for steering toward the head (the GS reads it at once)...
                 GSPcsx2Backend::SetOption("vr_camera", text);
+                // ...and the same camera in order with the draws (round 15): the GS rebuilds each field with the camera
+                // its draws were built with. Sent at once, the GS thread (which runs a field or more behind the game)
+                // often had the next frame's camera already: with the camera turned by the head every frame, the world
+                // moved by a frame's head turn in about half of all fields, the jitter on every head turn.
+                GSPcsx2Backend::SetOptionInOrder("vr_camera_gs", text);
                 if (g_vrHolding && vrHoldTraceOn())
                     std::fprintf(stderr, "[vr-hold] vr_camera from %X (held %X) at %lld\n", camera, g_vrHeld, static_cast<long long>(steadyMs() % 100000));
             }
@@ -1263,9 +1274,32 @@ namespace kamite
             std::memcpy(out, rdram + pos, 12);
             return std::isfinite(out[0] + out[1] + out[2]);
         }
+        // A stage is playing: no cutscene, movie or title, not the title room, and the player camera ran in this room within
+        // the last minute.
+        bool vrStagePlaying(const uint8_t *rdram)
+        {
+            uint32_t sta = 0;
+            std::memcpy(&sta, rdram + game::GameWork::address(game::GameWork::kFlags5E4), sizeof(sta));
+            if (sta & (game::Sta::kEvent | game::Sta::kMovie | game::Sta::kTitle))
+                return false;
+            const uint16_t room = currentRoom(rdram);
+            return room != game::GameWork::kTitleRoom && room == g_vrPlayerRoom && steadyMs() - g_playerCameraMs.load(std::memory_order_relaxed) <= 60000;
+        }
+
+        // Round 15: the scenario's shots during play (cScenario_startCamMotion's camera 0x463580: the stronger enemy walking
+        // in) are shown, on the cinema screen like a cutscene, with its fades. Rounds 9 to 14 held them on the player's
+        // view (the user saw Gene, not the entrance). PS2X_VR_SCENARIO_SHOTS=hold (test) keeps that.
+        bool vrScenarioShot(const uint8_t *rdram, uint32_t camera)
+        {
+            static const bool cinema = [] { const char *v = std::getenv("PS2X_VR_SCENARIO_SHOTS"); return !(v && std::strcmp(v, "hold") == 0); }();
+            return cinema && camera == 0x463580u && vrFull() && vrStagePlaying(rdram);
+        }
+
         // Whether this update of another camera gets the player's view (see above).
         bool vrHoldWanted(const uint8_t *rdram, uint32_t camera, uint32_t playerCamera)
         {
+            if (vrScenarioShot(rdram, camera))
+                return false;
             if (!vrHoldOn() || camera == 0 || camera == playerCamera || playerCamera < 0x100000u ||
                 playerCamera + 0x280u > PS2_RDRAM_SIZE || camera + 0x280u > PS2_RDRAM_SIZE)
                 return false;
