@@ -406,6 +406,29 @@ setting for that shortcut before trusting `frame.sh pad` there.
   and still didn't without foveation in the same session (lowest 84%). 5x drops to 54%. The play folder's GHR.ini
   now has `InternalResolution=4`; nothing else in it changed.
 
+### Round 14 (2026-11-27): foveation that follows the eyes
+
+- The dense part of each eye's world pass now sits where you look. The game turns on `XR_EXT_eye_gaze_interaction`,
+  reads the gaze with the eye poses each frame and moves each eye's density map to it, on a small leash so tracker
+  noise doesn't move it. A blink holds it for 0.3 s, and a longer loss eases back to round 13's fixed map in half a
+  second. `GHR.ini [VR] gaze_foveation=0` keeps the fixed map. Details in `docs/VR_ARCHITECTURE.md`.
+- With a made-up gaze in the middle or at the lower left edge, the picture round the gaze is pixel for pixel the full
+  one, and the dense bins follow a sweeping gaze without flicker from field to field. At 5x and level 3 the world pass
+  costs 44% of the unfoveated one with the gaze in the middle.
+- The tracker's gaze is valid in every eye frame with the headset on, but each sample is about 64 ms old by the
+  display time it's read for, so the dense region lands roughly 90 to 110 ms after the eyes move.
+- Forced-render runs in standby never miss a display frame, so they can't say whether a resolution holds worn. They're
+  only good for game speed, regressions, pictures and relative GPU cost now. `PS2X_VR_WEAR_BENCH=1` (through
+  `diag.env`) is the worn check instead: it cycles foveation off, fixed, gaze at level 2 and gaze at level 3 every
+  15 s and logs missed frames and GPU per present for each stretch.
+- The slow stretch in the intro cutscene at 4x and 5x (9 and 5 FPS, 47 and 93 ms of GPU a present) was there in round
+  13's build too. It's the game's depth of field with `PostEffects=upscaled`: with `off` the same stretch keeps 30 FPS
+  at 4x and 7 to 11 ms a present. At 3x it dips to about 77% for a few seconds. Switching the post effects for the
+  cinema is a look change, so it's waiting on a decision.
+- The installed build is this round's, at the play folder's `InternalResolution=3`; its GHR.ini wasn't touched this
+  round. At 3x it matches round 13's build in the unattended regression pair: same title and cutscene pictures, same
+  cutscene speed, the fight at 100% in both. Whether a higher resolution holds now is for the wear bench.
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws

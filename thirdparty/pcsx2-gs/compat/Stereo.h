@@ -29,8 +29,18 @@ namespace pcsx2gs::stereo
 		float position[3];
 		float tan_left, tan_right, tan_up, tan_down;
 	};
-	// Any thread: the poses the next field's eyes are drawn with (the XR thread, or the flat test's fixed eyes).
-	void SetEyes(const EyePose eyes[2]);
+	// Where the eyes look, sampled with the eye poses for the same display time: per eye, the gaze as tangents of that
+	// eye's own picture (x right, y up, as EyePose's tan_*). Vergence is ignored: both eyes look along the gaze ray's
+	// direction, so the two differ only by the eyes' own orientations.
+	struct Gaze
+	{
+		bool valid = false;
+		bool injected = false; // PS2X_VR_GAZE_TEST (diagnostic), not the tracker
+		float tx[2] = {}, ty[2] = {};
+	};
+	// Any thread: the poses the next field's eyes are drawn with (the XR thread, or the flat test's fixed eyes), and
+	// the gaze taken with them (null: no gaze sample, which counts as an invalid one).
+	void SetEyes(const EyePose eyes[2], const Gaze* gaze = nullptr);
 	// Any thread: the game camera's world-to-screen matrix (column-major, as camera.cpp's project uses it), and the
 	// turn camera.cpp gave it toward the head (radians: yaw about world up as Steer() gives it, pitch up).
 	// player: the player camera (false: another one, which the game only sends while the player camera is idle: the
@@ -135,10 +145,28 @@ namespace pcsx2gs::stereo
 	// the post passes and full-screen draws into the scene buffer). False for the HUD and text, other targets and
 	// cinema fields, which keep full density.
 	bool FoveateDraw();
-	// GS thread: an eye's planar projection for the density map: its fov tangents (left, right, up, down) and where they
-	// land in the frame's GS pixels (the last world draw's scissor middle and half size: pcx - hw at tan left, pcy - hh at tan up).
-	// False until there's a world draw, and outside full stereo.
-	bool FoveaFrame(int eye, float tan[4], float proj[4]);
+	// Gaze steering (GHR.ini [VR] gaze_foveation, PS2X_VR_GAZE_FOVEATION, on unless 0): while the runtime gives a valid
+	// gaze the full-density region follows it; otherwise the fixed map.
+	bool GazeFoveation();
+	// The wear bench (PS2X_VR_WEAR_BENCH=1, armed through diag.env): every PS2X_VR_WEAR_BENCH_SECONDS (15) the next
+	// foveation lever (off, fixed level 2, gaze level 2, gaze level 3) for a worn A/B, with [vr-perf] logged per
+	// segment. BenchSeconds() is 0 when it's off; Bridge calls BenchNext() at each segment's [vr-perf] line.
+	int BenchSeconds();
+	void BenchNext();
+	const char* BenchLeverName();
+	// GS thread: what an eye's density map is built from this field. tan: the eye's fov tangents (left, right, up,
+	// down); proj: where they land in the frame's GS pixels (the last world draw's scissor middle and half size: pcx - hw
+	// at tan left, pcy - hh at tan up). The falloff: full density within inner degrees of the centre (cx, cy: tangents of
+	// the eye's picture), then the density falls linearly to 1 / gmax of the middle's angular density over ramp degrees.
+	// state: 0 the fixed map (centred on the eye's axis), 1 following the gaze, 2 holding through a blink or dropout,
+	// 3 easing back to the fixed map. False until there's a world draw, and outside full stereo.
+	struct Fovea
+	{
+		float tan[4], proj[4];
+		float cx, cy, inner, ramp, gmax;
+		int state;
+	};
+	bool FoveaFrame(int eye, Fovea& f);
 
 	// Counters for the log line (any thread).
 	struct Stats
