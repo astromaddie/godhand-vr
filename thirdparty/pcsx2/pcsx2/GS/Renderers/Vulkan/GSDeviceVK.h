@@ -521,6 +521,8 @@ private:
 	u64 m_fov_stats[5] = {}; // foveated draws, eye-picture draws left full (not foveatable), other draws, map builds, maps changed
 	double m_fov_shaded_sum = 0; // over foveated draws since the last stats line: the share of fragments their maps left
 	u64 m_fov_shaded_n = 0;
+	double m_fov_build_ms = 0, m_fov_build_max = 0; // map builds on the CPU since the last stats line
+	u64 m_fov_built_logged = 0;
 	bool BuildFovMap(FovMap& m, const pcsx2gs::stereo::Fovea& f, float scale, std::vector<u8>& frag, double& shaded);
 	bool CreateFovSlot(FovMap& m, FovMap::Slot& s);
 	void DestroyFovMaps();

@@ -6466,11 +6466,13 @@ bool GSDeviceVK::BuildFovMap(FovMap& m, const pcsx2gs::stereo::Fovea& f, float s
 		rx = reach_env[0], ry = reach_env[1];
 	const u32 W = m.map_w, H = m.map_h, N = W * H;
 	// The falloff at every texel's middle, for the inner radius and for it plus the hysteresis, per axis: the fragment
-	// width (in target pixels) that keeps the angular density there at or above what the falloff asks for.
+	// size (1, 2 or 4 target pixels) that keeps the angular density there at or above what the falloff asks for.
+	// Quantised first: the finest over the reach is the same either way, and bytes filter faster.
 	const double fn = std::sqrt(1.0 + double(f.cx) * f.cx + double(f.cy) * f.cy);
 	const double fx = f.cx / fn, fy = f.cy / fn, fz = 1.0 / fn;
 	const double gmax = std::max(1.0f, f.gmax), ramp = std::max(0.01f, f.ramp);
-	std::vector<float> want(4 * N, 1e9f); // strict x, strict y, loose x, loose y
+	const auto size = [](double c) -> u8 { return c >= 4.0 ? 4 : c >= 2.0 ? 2 : 1; };
+	std::vector<u8> want(4 * N, 4); // strict x, strict y, loose x, loose y; outside the frame: coarsest (unseen)
 	for (u32 j = 0; j < H; j++)
 	{
 		const double Y = (j + 0.5) * 32.0;
@@ -6489,44 +6491,42 @@ bool GSDeviceVK::BuildFovMap(FovMap& m, const pcsx2gs::stereo::Fovea& f, float s
 			const double gl = 1.0 + (gmax - 1.0) * std::clamp((deg - f.inner - hyst) / ramp, 0.0, 1.0);
 			const double ax = q / std::sqrt(1.0 + ty * ty), ay = q / std::sqrt(1.0 + tx * tx);
 			const u32 k = j * W + i;
-			want[k] = static_cast<float>(gs * ax);
-			want[N + k] = static_cast<float>(gs * ay);
-			want[2 * N + k] = static_cast<float>(gl * ax);
-			want[3 * N + k] = static_cast<float>(gl * ay);
+			want[k] = size(gs * ax);
+			want[N + k] = size(gs * ay);
+			want[2 * N + k] = size(gl * ax);
+			want[3 * N + k] = size(gl * ay);
 		}
 	}
 	// The finest within the reach: a separable minimum over the texels whose middles are within it.
 	const int wx = static_cast<int>(rx / 32.0 + 0.5), wy = static_cast<int>(ry / 32.0 + 0.5);
-	std::vector<float> tmp(N);
+	std::vector<u8> tmp(N);
 	for (int c = 0; c < 4; c++)
 	{
-		float* p = want.data() + c * N;
+		u8* p = want.data() + c * N;
 		for (u32 j = 0; j < H; j++)
-			for (u32 i = 0; i < W; i++)
+		{
+			const u8* row = p + j * W;
+			for (int i = 0; i < static_cast<int>(W); i++)
 			{
-				float v = 1e9f;
-				for (int d = -wx; d <= wx; d++)
-				{
-					const int ii = static_cast<int>(i) + d;
-					if (ii >= 0 && ii < static_cast<int>(W))
-						v = std::min(v, p[j * W + ii]);
-				}
+				u8 v = 4;
+				const int a = std::max(0, i - wx), b = std::min(static_cast<int>(W) - 1, i + wx);
+				for (int ii = a; ii <= b && v > 1; ii++)
+					v = std::min(v, row[ii]);
 				tmp[j * W + i] = v;
 			}
-		for (u32 j = 0; j < H; j++)
+		}
+		for (int j = 0; j < static_cast<int>(H); j++)
+		{
+			const int a = std::max(0, j - wy), b = std::min(static_cast<int>(H) - 1, j + wy);
 			for (u32 i = 0; i < W; i++)
 			{
-				float v = 1e9f;
-				for (int d = -wy; d <= wy; d++)
-				{
-					const int jj = static_cast<int>(j) + d;
-					if (jj >= 0 && jj < static_cast<int>(H))
-						v = std::min(v, tmp[jj * W + i]);
-				}
+				u8 v = 4;
+				for (int jj = a; jj <= b && v > 1; jj++)
+					v = std::min(v, tmp[jj * W + i]);
 				p[j * W + i] = v;
 			}
+		}
 	}
-	const auto size = [](float c) -> u8 { return c >= 4.0f ? 4 : c >= 2.0f ? 2 : 1; };
 	frag.resize(2 * N);
 	const bool prev = m.frag.size() == frag.size();
 	double area = 0, shaded = 0;
@@ -6534,7 +6534,7 @@ bool GSDeviceVK::BuildFovMap(FovMap& m, const pcsx2gs::stereo::Fovea& f, float s
 	{
 		for (int a = 0; a < 2; a++)
 		{
-			const u8 strict = size(want[a * N + k]), loose = size(want[(2 + a) * N + k]);
+			const u8 strict = want[a * N + k], loose = want[(2 + a) * N + k];
 			u8 v = strict;
 			if (prev)
 			{
@@ -6641,11 +6641,14 @@ VkImageView GSDeviceVK::FovMapForDraw(const GSHWDrawConfig& config)
 	if (now - last_log > std::chrono::seconds(20))
 	{
 		last_log = now;
-		std::fprintf(stderr, "[vr-fov] draws: foveated %llu, eye picture at full density %llu, others %llu; maps built %llu, changed %llu; "
+		std::fprintf(stderr, "[vr-fov] draws: foveated %llu, eye picture at full density %llu, others %llu; maps built %llu (%.2f ms each on average, %.2f max), changed %llu; "
 							 "fragments %.1f%% of the picture's pixels on average over the last 20 s of foveated draws\n",
 			static_cast<unsigned long long>(m_fov_stats[0]), static_cast<unsigned long long>(m_fov_stats[1]),
 			static_cast<unsigned long long>(m_fov_stats[2]), static_cast<unsigned long long>(m_fov_stats[3]),
+			m_fov_stats[3] > m_fov_built_logged ? m_fov_build_ms / (m_fov_stats[3] - m_fov_built_logged) : 0.0, m_fov_build_max,
 			static_cast<unsigned long long>(m_fov_stats[4]), m_fov_shaded_n ? m_fov_shaded_sum / m_fov_shaded_n : 0.0);
+		m_fov_built_logged = m_fov_stats[3];
+		m_fov_build_ms = m_fov_build_max = 0;
 		m_fov_shaded_sum = 0;
 		m_fov_shaded_n = 0;
 	}
@@ -6714,7 +6717,11 @@ VkImageView GSDeviceVK::FovMapForDraw(const GSHWDrawConfig& config)
 		// which no open pass has (switching views below ends the pass that had it).
 		std::vector<u8> frag;
 		double shaded = 0;
+		const auto b0 = std::chrono::steady_clock::now();
 		const bool changed = BuildFovMap(*map, f, scale, frag, shaded);
+		const double bms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b0).count();
+		m_fov_build_ms += bms;
+		m_fov_build_max = std::max(m_fov_build_max, bms);
 		std::memcpy(map->built, want, sizeof(want));
 		map->has_built = true;
 		m_fov_stats[3]++;
