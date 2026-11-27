@@ -451,6 +451,21 @@ setting for that shortcut before trusting `frame.sh pad` there.
   lowest second 100%) and the same title and cutscene pictures; the pause menu is the same picture with the head
   straight.
 
+### Round 16 (2026-11-27): where 3x at 60 FPS goes
+
+- I traced a 3x/60 fight to see where each field's 13.8 ms of GPU goes: the world pass is 3.9 ms an eye, the game's
+  post effects (depth of field, bloom, the frame copy) another 2.5 an eye, then 0.4 ms for the copies into the
+  headset's swapchain. All of it reads the eye's own picture, so there's nothing to do once and share between eyes.
+  The table is in `docs/VR_ARCHITECTURE.md`.
+- The slow seconds are the GPU, not the CPU (the GS thread sits at 65%). They come when a held view frames the fighters
+  close up and the world pass gets dearer: 15 to 19 ms a present.
+- I didn't find a saving that leaves the picture alone and is worth having. Sharing one downscaled frame between the
+  depth of field's strips saves 0.13 ms an eye but shifts a thin band at a strip's edge, so it's a test switch
+  (`PS2X_VR_DOWNSCALE_REUSE=1`), off. The post effects at PS2 resolution or off don't fix the slow seconds either.
+- What's left for 3x at 60 is foveation, which already follows the eyes when worn and isn't in these standby numbers.
+  The wear bench at 3x/60 measures that worn. 4x at 30 FPS didn't get cheaper, so it stays where round 14 left it.
+- The installed build and the play folder are round 15's, untouched.
+
 ## Notes for VR
 
 - Every frame goes through PCSX2's GS in `libpcsx2gs.so`: `GSRendererHW::Draw` and `GSDeviceVK::RenderHW`. The draws

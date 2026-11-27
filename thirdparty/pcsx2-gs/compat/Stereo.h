@@ -161,6 +161,11 @@ namespace pcsx2gs::stereo
 	// than its middle's angular density; 2 (the default) lets it fall to half that past 30 to 50 degrees off the eye's
 	// axis; 3 to a quarter past 25 to 50 degrees. GSDeviceVK applies it to the world pass with a fragment density map.
 	int Foveation();
+	// Round 16's test lever (GSRendererHW::HandleTextureHazards): the depth of field's strips share one downscaled copy
+	// of the frame. Off unless PS2X_VR_DOWNSCALE_REUSE=1 (=right: the right eye's pass only); not the same picture at a
+	// strip's edge. NoteDownscaleReuse counts the copies made and reused (the stereo downscale reuse line).
+	bool DownscaleReuse();
+	void NoteDownscaleReuse(bool reused);
 	// GS thread, for the draw PrepareDraw just looked at: it's part of the eye's own picture (the world, billboards,
 	// the post passes and full-screen draws into the scene buffer). False for the HUD and text, other targets and
 	// cinema fields, which keep full density.

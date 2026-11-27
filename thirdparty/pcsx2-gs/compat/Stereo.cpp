@@ -22,6 +22,9 @@
 
 namespace pcsx2gs::stereo
 {
+	// Round 16: the downscale reuse lever's counters (the stereo downscale reuse line).
+	static std::atomic<uint64_t> g_downscaleFilled{0}, g_downscaleReused{0};
+
 	std::atomic<int> g_mode{[]() {
 		const char* v = std::getenv("PS2X_VR_STEREO");
 		if (!v || !*v || std::strcmp(v, "0") == 0)
@@ -2442,6 +2445,9 @@ namespace pcsx2gs::stereo
 			}
 			std::fprintf(stderr, "[pcsx2-gs] stereo diag: targets%s; display seen %x %x %x %x; skip start %x end %x\n", s.c_str(),
 				g_dispSeen[0], g_dispSeen[1], g_dispSeen[2], g_dispSeen[3], g_whyStart, g_whyEnd);
+			if (const uint64_t made = g_downscaleFilled.load(std::memory_order_relaxed))
+				std::fprintf(stderr, "[pcsx2-gs] stereo downscale reuse: copies made %llu, reused %llu\n", (unsigned long long)made,
+					(unsigned long long)g_downscaleReused.load(std::memory_order_relaxed));
 			g_whyStart = g_whyEnd = 0;
 		}
 		// The eye pictures: each eye's copy of the buffer the display shows now.
@@ -2557,6 +2563,22 @@ namespace pcsx2gs::stereo
 		// Off, round 13's fixed map, and the map that follows the gaze at both falloffs.
 		const BenchLeverDef kBenchLevers[] = {{"off", 0, false}, {"fixed level 2", 2, false}, {"gaze level 2", 2, true}, {"gaze level 3", 3, true}};
 		constexpr int kBenchLeverCount = 4;
+	}
+
+	// PS2X_VR_DOWNSCALE_REUSE: 0 off (the default), 1 on, "right" in the right eye's pass only (with
+	// PS2X_VR_STEREO=identity the left eye is then the exact reference picture).
+	bool DownscaleReuse()
+	{
+		static const int mode = [] {
+			const char* v = std::getenv("PS2X_VR_DOWNSCALE_REUSE");
+			return !v ? 0 : v[0] == '1' ? 1 : v[0] == 'r' ? 2 : 0;
+		}();
+		return mode == 1 || (mode == 2 && g_eye == 1);
+	}
+
+	void NoteDownscaleReuse(bool reused)
+	{
+		(reused ? g_downscaleReused : g_downscaleFilled).fetch_add(1, std::memory_order_relaxed);
 	}
 
 	int Foveation()

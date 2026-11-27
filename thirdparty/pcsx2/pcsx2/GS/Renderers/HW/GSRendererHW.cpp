@@ -19,6 +19,21 @@
 #include <cstdio>
 #include <cstdlib>
 
+// pcsx2gs (Kamite): VR, the downscaled copy kept for God Hand's depth-of-field strips (HandleTextureHazards).
+namespace
+{
+	struct DownscaleCopy
+	{
+		GSDevice::RecycledTexture tex;
+		const GSTexture* src = nullptr;
+		const GSTextureCache::Target* target = nullptr;
+		u64 draw_n = ~0ull, transfer_n = ~0ull;
+		GSVector2i size = GSVector2i(0, 0);
+		u32 factor = 0;
+	};
+	DownscaleCopy s_downscale_copy;
+}
+
 namespace pcsx2gs
 {
 	extern std::atomic<bool> g_drawDof;      // compat/Bridge.cpp: pcsx2gs_set_option("dof")
@@ -172,17 +187,20 @@ void GSRendererHW::SetTCOffset()
 
 GSRendererHW::~GSRendererHW()
 {
+	s_downscale_copy = {}; // pcsx2gs (Kamite): back to the pool while the device is still there
 	g_texture_cache.reset();
 }
 
 void GSRendererHW::Destroy()
 {
+	s_downscale_copy = {}; // pcsx2gs (Kamite)
 	g_texture_cache->RemoveAll(true, true, true);
 	GSRenderer::Destroy();
 }
 
 void GSRendererHW::PurgeTextureCache(bool sources, bool targets, bool hash_cache)
 {
+	s_downscale_copy = {}; // pcsx2gs (Kamite): it names a target
 	g_texture_cache->RemoveAll(sources, targets, hash_cache);
 }
 
@@ -9340,6 +9358,29 @@ __ri void GSRendererHW::HandleTextureHazards(const GSTextureCache::Target* rt, c
 
 	const GSVector2i scaled_copy_size = GSVector2i(static_cast<int>(std::ceil(static_cast<float>(copy_size.x) * scale)),
 		static_cast<int>(std::ceil(static_cast<float>(copy_size.y) * scale)));
+
+	// pcsx2gs (Kamite): VR, a test lever, off unless PS2X_VR_DOWNSCALE_REUSE=1 (or =right: the right eye's pass only).
+	// God Hand's depth of field reads the upscaled frame into its native-size buffer in 8 strips, and each strip's draw
+	// makes its own downscaled copy of the strip's part of the frame (a cleared 512x448 target and a pass, per strip and
+	// eye). The strips are consecutive draws reading a frame none of them writes, so one copy of the whole frame can
+	// serve them all: same source texture, the draw right before was this copy's, no transfer since, same factor and
+	// size. Round 16 measured 0.13 ms an eye saved at 3x, and an identity A/B differing in a thin band at a strip's edge
+	// (up to 418 pixels over 8 levels, at the top of the sky): each strip's own copy has the clear colour just past its
+	// part, which the strip's filtering reaches. Not the same picture, so not on by default.
+	const bool box_downscale = m_downscale_source && !src_target->m_texture->IsDepthStencil() &&
+		std::floor(src_target->GetScale()) == src_target->GetScale();
+	const bool reuse_on = box_downscale && pcsx2gs::stereo::On() && pcsx2gs::stereo::DownscaleReuse() &&
+		!(rt && rt->m_texture == src_target->m_texture) && !(ds && ds->m_texture == src_target->m_texture);
+	if (reuse_on && s_downscale_copy.tex && s_downscale_copy.src == src_target->m_texture && s_downscale_copy.draw_n + 1 == s_n &&
+		s_downscale_copy.transfer_n == s_transfer_n && s_downscale_copy.size == scaled_copy_size &&
+		s_downscale_copy.factor == static_cast<u32>(src_target->GetScale()) && s_downscale_copy.target == src_target)
+	{
+		s_downscale_copy.draw_n = s_n;
+		pcsx2gs::stereo::NoteDownscaleReuse(true);
+		m_conf.tex = s_downscale_copy.tex.get();
+		return;
+	}
+
 	const bool clear = src_target->m_texture->IsRenderTarget();
 	src_copy.reset(g_gs_device->CreateCompatible(src_target->m_texture, scaled_copy_size, clear));
 	if (!src_copy) [[unlikely]]
@@ -9372,8 +9413,24 @@ __ri void GSRendererHW::HandleTextureHazards(const GSTextureCache::Target* rt, c
 			{
 				copy_rect += GSVector4i(source_region.GetMinX(), source_region.GetMinY()).xyxy();
 			}
+			// pcsx2gs (Kamite): a copy kept for the next strips covers the whole frame (see above).
+			if (reuse_on && !target_region)
+				copy_rect = src_target->GetUnscaledRect();
 			const GSVector4 dRect = GSVector4((copy_rect + GSVector4i(-1, 1).xxyy()).rintersect(src_target->GetUnscaledRect()));
 			g_gs_device->FilteredDownsampleTexture(src_target->m_texture, src_copy.get(), downsample_factor, clamp_min, dRect);
+			if (reuse_on && !target_region)
+			{
+				s_downscale_copy.tex = std::move(src_copy);
+				s_downscale_copy.src = src_target->m_texture;
+				s_downscale_copy.target = src_target;
+				s_downscale_copy.draw_n = s_n;
+				s_downscale_copy.transfer_n = s_transfer_n;
+				s_downscale_copy.size = scaled_copy_size;
+				s_downscale_copy.factor = downsample_factor;
+				pcsx2gs::stereo::NoteDownscaleReuse(false);
+				m_conf.tex = s_downscale_copy.tex.get();
+				return;
+			}
 		}
 	}
 	else

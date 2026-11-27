@@ -533,6 +533,10 @@ where the wearer looks, and the fixed map is only used while there's no gaze.
   everything a real pose drives (steering, the eyes, the layer, a menu's placing): 4 s still, 12 s of smooth turning
   (yaw 40 degrees either way every 4 s, 63 degrees a second at the middle, pitch 12 degrees every 5.3 s), 12 s of sharp
   turns of 50 to 80 degrees in 0.3 s each (310 to 500 degrees a second at the peak) with 1.2 s held between, 2 s still.
+- `PS2X_VR_DOWNSCALE_REUSE=1` (round 16, a test lever, off by default): the depth of field's 8 strips share one
+  downscaled copy of the frame instead of a copy each; `=right` does it in the right eye only, so with
+  `PS2X_VR_STEREO=identity` the left eye is the reference. `[pcsx2-gs] stereo downscale reuse` counts the copies made
+  and reused. It isn't the same picture at a strip's edge (Measured, round 16).
 - `PS2X_VR_CAMERA_IN_ORDER=0` rebuilds fields with the newest camera as before round 15; `PS2X_VR_STEADY_AB=<s>`
   switches between that and the in-order camera every s seconds (the old way first) for an A/B in one run, logged as
   `[vr-steady] fields rebuilt with ...`. `PS2X_VR_MENU_LAYER=0` puts menus back in the eyes;
@@ -839,6 +843,70 @@ With the head still both are 0 (means 0.000 to 0.017; the newest camera's rare l
   630, 2369) are the same pictures pixel for pixel; dumps later in the cutscene differ only by the game's timing (a
   frame of animation, the loading text's glow), as gameplay started one field apart. The pause menu with the head
   straight is the same picture at the same place and size.
+
+## Measured (2026-11-27, round 16: where 3x at 60 FPS goes)
+
+Forced-render runs in standby, round 15's method: the scripted head (`PS2X_VR_HEAD_PATH=1`), eyes paced at 72 Hz, Stage
+1's street, the fight driven by the pad script, the pause. Same caveat as round 14: forced runs never miss a frame, so
+they give game speed and GPU cost, not whether 3x at 60 FPS holds worn.
+
+Where a field's GPU time goes in the fight (a Turnip trace of round 15's build, 70 s of the fight, 4,161 fields; the
+trace's own cost included), ms per field:
+
+| Pass | Left eye | Right eye | After both eyes |
+| --- | --- | --- | --- |
+| World (two passes: about 250 draws, then about 56 after the first post effects), foveated | 3.84 | 3.90 | |
+| Native-size depth of field: the downsample, 8 strips each with its own downscaled copy | 0.64 | 0.64 | |
+| Full-resolution one-draw passes (hazard copies, the post effects' copies) | 0.47 | 0.48 | |
+| Full-resolution post passes of 3 to 8 draws | 0.49 | 0.49 | |
+| The frame copy into the display buffer (two sprites) | 0.39 | 0.39 | |
+| The depth of field's layered composite (9 to 30 draws, and its depth-tested part) | 0.36 | 0.36 | |
+| 128x128 effect passes (they read the eye's picture) | 0.11 | 0.11 | |
+| Eye copies into the 2160x2160 swapchain images | | | 0.44 |
+| The vsync's Merge (only the flat window, which isn't shown) | | | 0.14 |
+| The forced run's stand-in for the compositor (not there worn) | | | 0.24 |
+| Total | 6.42 | 6.51 | 0.84 |
+
+- That's 13.8 ms a field, about 81% of the GPU's time at 59 fields a second. The world pass is 57% of it and is real
+  shading at 1536x1344 an eye; the rest is the game's post effects at full and native size, all of which read the
+  eye's own picture. Nothing in a field is the same in both eyes except the 128x128 and 256x256 passes' inputs, and
+  those read the scene too, so there's no eye-independent work to share.
+- CPU per thread (top -H over 20 s of the fight, untraced): GSThread 65 to 67%, GameThread 52% and 40%, VUThread 28%,
+  GIFThread 8 to 9%. The CPU has room.
+- The slow seconds are GPU: they come in bursts where a held view frames the fighters close up (the player camera held
+  1 to 3 m from Gene), GPU per present goes to 15 to 19 ms, and the GS thread waits on its command-buffer fences (1.1 s
+  of fence waits in a 10 s window against 8 ms in a normal one).
+- At 3x the fragment density map gives the world pass 6 bins of 768x448 and the fixed map shades 82% of the pixels.
+  Turnip turns off low-resolution Z for every pass with a density map ("Uses a fragment density map"), but the world
+  pass had it off anyway (round 12: its first draw blends and writes depth). A forced run cycling the wear bench's
+  levers every 15 s couldn't separate them: the scene changes more between segments than the levers do.
+
+What I tried:
+
+| Lever | Look | GPU ms/present (fight average) | Speed, lowest second, seconds under 95% |
+| --- | --- | --- | --- |
+| None: round 15's build (s3x60, b1) | | 11.7, 11.7 | 99.2% (80), 12 of 219; 99.4% (86), 10 of 219 |
+| Strips share one downscaled copy (`PS2X_VR_DOWNSCALE_REUSE`, trace A/B in one run) | differs at a strip's edge | 0.13 less an eye | |
+| Whole-target hazard copies as image copies | same | none: no such copy in the fight | |
+| `PostEffects=ps2` (run ops2, shorter run) | changes the depth of field and bloom | 11.4 | 99.1% (83), 7 of 159 |
+| `PostEffects=off` (run ooff, shorter run) | no native-size fix at all | 12.9 | 98.9% (75), 11 of 140 |
+
+- The strip copies: each of the depth of field's 8 strips per eye gets its own cleared 512x448 copy of its part of the
+  frame. One copy of the whole frame shared by the strips (`PS2X_VR_DOWNSCALE_REUSE=1`) saves 0.13 ms an eye (identity
+  run, the right eye with it and the left without, Turnip trace). It isn't the same picture: the identity A/B differs in
+  a thin band at a strip's edge, up to 418 pixels over 8 levels at the top of the sky (field 4681), because each strip's
+  own copy has the clear colour just past its part and the strip's filtering reaches it. So it's a test switch, off.
+- The hazard copies that looked like 1:1 copies drawn as passes don't come through the hazard path in the fight, so
+  turning them into image copies saved nothing; that change isn't in the code.
+- The Merge at each vsync (0.14 ms) only feeds the flat window, but it's also where PCSX2 looks up the display target,
+  which keeps an uploaded display picture (the movies) current. Skipping it wasn't worth that risk for 1%.
+- ops2 and ooff ran a shorter route (12 fight rounds, 250 to 270 s), so their averages hold more fight and less street
+  and pause than the 219 s baselines; read them as "no big win", not to the tenth. Neither holds the slow seconds.
+- So there's no invisible saving worth having. 3x at 60 FPS needs about 20% less GPU in its slow seconds, and the only
+  levers that size change the look: foveation that follows the eyes (level 2 is the default worn; with the gaze the
+  dense bins cover far less of the picture than the fixed map, round 14), level 3, or the post effects.
+- 4x at 30 FPS is where round 13 and 14 left it: nothing this round makes it cheaper, so there's nothing new for a worn
+  qualification.
 
 ## Known defects
 
