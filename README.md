@@ -2,7 +2,17 @@
 
 God Hand for the Steam Frame, in VR. It's a personal port of [God Hand: Rearmed](https://github.com/God-Hand-Rearmed/God-Hand-Rearmed), which is a native PC build of Clover Studio's God Hand (PlayStation 2, 2006) made by recompiling the game's own code.
 
-I built this for myself and I'm putting it up in case it's useful to someone else. I'm not promising support, releases or a roadmap.
+I built this for myself and I'm putting it up in case it's useful to someone else. I'm not promising support or a roadmap.
+
+## Install
+
+Download `GodHandVR-v0.1.0-SteamFrame-install.zip` from the [latest release](https://github.com/astromaddie/godhand-vr/releases/latest). It's a full build with nothing from the disc in it. You need your own disc image of the USA release, SLUS-21503, and it has to be that exact version ([DISC_HASHES.md](DISC_HASHES.md) has the hashes). Unzip it and run this on the Frame (Desktop Mode terminal or SSH):
+
+```sh
+bash install-godhand-vr.sh --disc /path/to/your.iso
+```
+
+Or run `bash install-godhand-vr.sh --frame steamos@frame.local --disc /path/to/your.iso` from a computer that can SSH to the Frame. It adds God Hand VR to your Steam library and copies your disc image to `~/.local/share/GodHandVR`. Steam restarts once. Running it again upgrades and keeps your saves. The release notes have the rest.
 
 ## What it is
 
@@ -32,11 +42,7 @@ The settings live in the `[VR]` section of `GHR.ini` (world scale, HUD distance 
 
 No game data is in this repo, and none ends up in the package. The game reads your disc image when it runs, and the recompiled game code is generated on your machine from it.
 
-## Install a release
-
-The [Releases](https://github.com/astromaddie/godhand-vr/releases) page has a ready-made Frame build. Unzip it and run `bash install-godhand-vr.sh --disc /path/to/your.iso` on the Frame, or add `--frame steamos@frame.local` to run it from a computer that can SSH to the Frame. It adds God Hand VR to your Steam library and puts your disc image where the game looks for it. The README.txt in the zip has the rest.
-
-## Build and install
+## Build from source
 
 The short version: generate the game code from your disc the way [docs/BUILDING.md](docs/BUILDING.md) says, then cross-compile with zig.
 
