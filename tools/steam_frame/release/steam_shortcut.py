@@ -118,17 +118,34 @@ def shortcut_appid(exe_quoted, name):
 
 # ---- text VDF (config.vdf: the compatibility tool) -----------------------------
 
+def without_mapping(text, appid):
+    """config.vdf without this app id's CompatToolMapping entry. Other sections key
+    blocks by app id too (Steam's own SizeOnDisk stats), so only the text between
+    CompatToolMapping's braces is touched."""
+    m = re.search(r'\n\t*"CompatToolMapping"\n\t*\{\n', text)
+    if not m:
+        return text
+    depth, end = 1, m.end()
+    while depth and end < len(text):
+        if text[end] == "{":
+            depth += 1
+        elif text[end] == "}":
+            depth -= 1
+        end += 1
+    end -= 1
+    body = re.sub(r'\t*"%d"\n\t*\{\n(?:\t*"[^"]*"\t+"[^"]*"\n)*\t*\}\n' % appid, "", text[m.end():end])
+    return text[:m.end()] + body + text[end:]
+
+
 def set_compat(appid, tool):
     path = os.path.join(STEAM, "config/config.vdf")
     text = open(path).read()
     shutil.copyfile(path, path + ".stargate-backup")
+    text = without_mapping(text, appid)   # (replace a mapping already there for this id)
     m = re.search(r'(\n(\t*)"CompatToolMapping"\n\t*\{\n)', text)
     if not m:
         raise SystemExit("config.vdf has no CompatToolMapping")
     tabs = m.group(2) + "\t"
-    # (replace a mapping already there for this id)
-    text = re.sub(r'\n\t*"%d"\n\t*\{\n(?:\t*"[^"]*"\t+"[^"]*"\n)*\t*\}' % appid, "", text, count=1)
-    m = re.search(r'(\n(\t*)"CompatToolMapping"\n\t*\{\n)', text)
     block = ('%s"%d"\n%s{\n%s\t"name"\t\t"%s"\n%s\t"config"\t\t""\n%s\t"priority"\t\t"250"\n%s}\n'
              % (tabs, appid, tabs, tabs, tool, tabs, tabs, tabs))
     text = text[:m.end()] + block + text[m.end():]
@@ -139,7 +156,7 @@ def set_compat(appid, tool):
 def remove_compat(appid):
     path = os.path.join(STEAM, "config/config.vdf")
     text = open(path).read()
-    new = re.sub(r'\n\t*"%d"\n\t*\{\n(?:\t*"[^"]*"\t+"[^"]*"\n)*\t*\}' % appid, "", text, count=1)
+    new = without_mapping(text, appid)
     if new != text:
         shutil.copyfile(path, path + ".stargate-backup")
         open(path + ".tmp", "w").write(new)
