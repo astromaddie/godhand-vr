@@ -32,6 +32,10 @@ The settings live in the `[VR]` section of `GHR.ini` (world scale, HUD distance 
 
 No game data is in this repo, and none ends up in the package. The game reads your disc image when it runs, and the recompiled game code is generated on your machine from it.
 
+## Install a release
+
+The [Releases](https://github.com/astromaddie/godhand-vr/releases) page has a ready-made Frame build. Unzip it and run `bash install-godhand-vr.sh --disc /path/to/your.iso` on the Frame, or add `--frame steamos@frame.local` to run it from a computer that can SSH to the Frame. It adds God Hand VR to your Steam library and puts your disc image where the game looks for it. The README.txt in the zip has the rest.
+
 ## Build and install
 
 The short version: generate the game code from your disc the way [docs/BUILDING.md](docs/BUILDING.md) says, then cross-compile with zig.

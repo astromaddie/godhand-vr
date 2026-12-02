@@ -89,6 +89,21 @@ On the Frame:
 `vpad` creates a gamepad through `/dev/uinput` (the steamos user is in the input group). It uses pid.codes' test ids
 (1209:0001). With an Xbox 360 id, Steam Input grabbed it and made its own virtual pad instead, and GHR never saw it.
 
+## Releases
+
+`tools/steam_frame/release/make_release.sh VERSION ~/build/ghr-frame/package/GodHandFrame OUT` zips the package as
+`GodHandVR-v<VERSION>-SteamFrame-install.zip` with `install-godhand-vr.sh`, `steam_shortcut.py` (the same one
+FrameZDoom's installer uses) and a README.txt, and writes SHA256SUMS. It refuses anything that looks like it came
+from the disc.
+
+The installer runs on the Frame, or from a computer with `--frame steamos@<host>`. It needs no devkit tools: it copies
+the package to `~/Games/GodHandVR`, checks every file against `BUILD-METADATA.json`, and adds an ordinary Steam
+shortcut called God Hand VR (compat tool `SteamLinuxRuntime_4-arm64`, the repo's cover, logo and icon) by rewriting
+`shortcuts.vdf` with Steam stopped for a moment. The play folder is `~/.local/share/GodHandVR`. A fresh one gets a
+GHR.ini with `[Launcher] Show=0` and `InternalResolution=3`; `--disc` copies the image there as `disc.iso`. Running it
+again replaces the program folder and leaves the play folder alone. `--uninstall` takes the shortcut and the program
+folder out. `GODHAND_FOLDER` and `GODHAND_NAME` install under another name for tests (the folder has to end in VR).
+
 ## Measured on the Frame (2026-11-26)
 
 All from a Steam launch of commit `9c7a940`, flat, 1920x1080 window, PCSX2 GS on Vulkan (Turnip, Adreno 750) at 3x
