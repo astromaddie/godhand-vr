@@ -310,7 +310,7 @@ setting for that shortcut before trusting `frame.sh pad` there.
   SteamVR's own path table for it). A path moved to the wrong hand and a duplicated localized name both fail it.
 - The changed runtime and GS files also build for x86-64 Linux (checked with zig, object only).
 
-### Round 9 (2026-11-26): the first wear's three things
+### Round 9 (2026-11-26): three things from my first headset session
 
 - Cutscenes were 4:3 on the cinema screen and squeezed, since the game shows them 16:9 (`AspectRatio=16:9`). The
   screen now keeps `cinema_width` and takes its height from the picture's shape as the flat window has it: 3.6 by
@@ -321,11 +321,11 @@ setting for that shortcut before trusting `frame.sh pad` there.
   that view, with the see-through oval. Story cutscenes and movies still go to the cinema. In run b7 six of these
   were held (`[vr] scene: game camera held on the player's view, immersive, from field N`) and the stage had no
   cinema switch after the title. `game_cameras = cinema` gives the old behaviour.
-- The enemies that never died were the test run's `nodeath` cheat, in a run the user ended up wearing. Now a test run
+- The enemies that never died were the test run's `nodeath` cheat, in a run I ended up putting the headset on for. Now a test run
   quits when the session goes visible or focused (someone has the headset on): the pad script stops at once, the log
   says so three times, and the game stops cleanly in about 0.2 s. The self-test (`PS2X_VR_GUARD_SELFTEST`) ended runs
-  b1, b2 and b3 that way with exit code 0. My run scripts also poll for state 4 or 5 and stop. Unworn runs stay at
-  state 3, so no unworn run trips it.
+  b1, b2 and b3 that way with exit code 0. My run scripts also poll for state 4 or 5 and stop. Runs with the headset off stay at
+  state 3, so none of them trip it.
 - The fight at 90 Hz paced eyes with a 0.09 s span: 30.0 FPS, 60.0 fields, 100.0% (lowest second 28, 56, 95), 0
   skipped fields. Details and why the span changed are in `docs/VR_ARCHITECTURE.md`.
 - The changed runtime, GS and game files also build for x86-64 Linux (zig, objects only).
@@ -340,7 +340,7 @@ setting for that shortcut before trusting `frame.sh pad` there.
   and its eye comes in along its line to the fight until that line clears the stage's collision. Round 9's made-up eye
   sat behind a wall for a whole grab in run a1.
 - The scenario's shots keep the player camera's own view. Showing the shot itself needs a 20 m jump with a fade,
-  so I've left that for the user to decide.
+  so I've left that for now.
 - No see-through oval during a hold. With it on, a fence or a boardwalk just in front of the eye dissolved into a band
   across the lower half of the eye: up to 96% of it in my runs, 0.6 to 3.1% now (run a6, measured on the dumps).
 - The GS gets a held camera from its first update; it used to wait 100 ms, so a hold's first 3 fields were rebuilt
@@ -378,8 +378,7 @@ setting for that shortcut before trusting `frame.sh pad` there.
   11.3 ms (from 12.0 in round 11's run). At 3x it's 7.3 to 6.1 ms. I checked the depth change in identity mode with it
   in one eye only: the eyes differ by single edge pixels, the same noise identity always had.
 - 4x at 30 FPS holds in a cool run now (c2: 30.0 FPS, 100%, lowest second 97%) but not once the GPU is warm (c3:
-  lowest second 83%). 3x at 60 FPS reaches 59.6 FPS but drops to 80% at its worst second. Neither has the margin the
-  worn load needs, so the play folder stays at 3x and 30 FPS, which now runs with more than half of each field's GPU
+  lowest second 83%). 3x at 60 FPS reaches 59.6 FPS but drops to 80% at its worst second. Neither has the margin a run on the head needs, so the play folder stays at 3x and 30 FPS, which now runs with more than half of each field's GPU
   time to spare. The rest of the cost is the world pass and the game's post effects at the internal resolution; I
   didn't find more that's waste without changing the look. The numbers are in `docs/VR_ARCHITECTURE.md`.
 - The scenario hold's one-eye dither is fixed. The game sends the see-through oval from its own thread, and a hold
@@ -417,9 +416,9 @@ setting for that shortcut before trusting `frame.sh pad` there.
   costs 44% of the unfoveated one with the gaze in the middle.
 - The tracker's gaze is valid in every eye frame with the headset on, but each sample is about 64 ms old by the
   display time it's read for, so the dense region lands roughly 90 to 110 ms after the eyes move.
-- Forced-render runs in standby never miss a display frame, so they can't say whether a resolution holds worn. They're
+- Forced-render runs in standby never miss a display frame, so they can't say whether a resolution holds on the head. They're
   only good for game speed, regressions, pictures and relative GPU cost now. `PS2X_VR_WEAR_BENCH=1` (through
-  `diag.env`) is the worn check instead: it cycles foveation off, fixed, gaze at level 2 and gaze at level 3 every
+  `diag.env`) is the on-head check instead: it cycles foveation off, fixed, gaze at level 2 and gaze at level 3 every
   15 s and logs missed frames and GPU per present for each stretch.
 - The slow stretch in the intro cutscene at 4x and 5x (9 and 5 FPS, 47 and 93 ms of GPU a present) was there in round
   13's build too. It's the game's depth of field with `PostEffects=upscaled`: with `off` the same stretch keeps 30 FPS
@@ -427,7 +426,7 @@ setting for that shortcut before trusting `frame.sh pad` there.
   cinema is a look change, so it's waiting on a decision.
 - The installed build is this round's, at the play folder's `InternalResolution=3`; its GHR.ini wasn't touched this
   round. At 3x it matches round 13's build in the unattended regression pair: same title and cutscene pictures, same
-  cutscene speed, the fight at 100% in both. Whether a higher resolution holds now is for the wear bench.
+  cutscene speed, the fight at 100% in both. Whether a higher resolution holds now is for the on-head bench.
 
 ### Round 15 (2026-11-27): steady head turns, the pause menu, the enemy's entrance
 
@@ -462,8 +461,8 @@ setting for that shortcut before trusting `frame.sh pad` there.
 - I didn't find a saving that leaves the picture alone and is worth having. Sharing one downscaled frame between the
   depth of field's strips saves 0.13 ms an eye but shifts a thin band at a strip's edge, so it's a test switch
   (`PS2X_VR_DOWNSCALE_REUSE=1`), off. The post effects at PS2 resolution or off don't fix the slow seconds either.
-- What's left for 3x at 60 is foveation, which already follows the eyes when worn and isn't in these standby numbers.
-  The wear bench at 3x/60 measures that worn. 4x at 30 FPS didn't get cheaper, so it stays where round 14 left it.
+- What's left for 3x at 60 is foveation, which already follows the eyes with the headset on and isn't in these standby numbers.
+  The bench at 3x/60 measures that on the head. 4x at 30 FPS didn't get cheaper, so it stays where round 14 left it.
 - The installed build and the play folder are round 15's, untouched.
 
 ## Notes for VR

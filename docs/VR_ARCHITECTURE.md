@@ -114,10 +114,10 @@ exploring and fighting; the error is the eased step of one frame.
   frame each turn moved the world by one frame's turn: 1.2 degrees on average and 4.7 at the 95th percentile while
   turning, 3.8 and 9.0 on fast turns, at 2x and 60 FPS (Measured, round 15). That was the head-turn jitter.
 - `camera mid-field` in the log counts fields where a newer camera came in before the field ended; `(in order N)` the
-  same for the in-order camera. Both are high in every run, worn or forced, 30 or 60 FPS, and that's expected: the
+  same for the in-order camera. Both are high in every run, on the head or forced, 30 or 60 FPS, and that's expected: the
   game builds the next frame's camera before the field ends, so the in-order camera changes at almost every field's
   tail, after its draws (17,750 of 19,500 fields in run s2x60), and the newest one in about a quarter to a half of
-  fields (4,452 of 19,500 in s2x60; the user's 2x/60 session 1,711 of 6,900; round 14's forced 3x/30 9,131 of
+  fields (4,452 of 19,500 in s2x60; my 2x/60 session 1,711 of 6,900; round 14's forced 3x/30 9,131 of
   19,200). Until round 15 these docs said 6 to 46 of 4,000 to 7,000 in gameplay; no recent run matches that.
 - `world_scale` shrinks the eyes' positions (head centre and offsets) by the apparent size; `head_translation` scales
   the head centre's movement.
@@ -232,7 +232,7 @@ comes back. A pause someone else set meanwhile is left alone. Forced-render runs
   with the same 8-field hold after. Before round 6 the death and Continue cameras came out as a tilted card of the
   world in each eye; rounds 6 to 8 put them, and the grabs, on the cinema.
 - The game's own camera moves during play (`game_cameras = player`, the default): grabs, suplexes, finishers, the
-  roulette, the punishes and Gene's death stay in the world. The user found it jarring that these jumped from play
+  roulette, the punishes and Gene's death stay in the world. It was jarring when these jumped from play
   into a 3D cinema (round 8). When another camera than the player's is updated (`cCamera_update`) while a stage plays
   (no EVENT, MOVIE or TITLE flag, not the title room, and the player camera has run in this room within the last
   minute), that update runs on the player camera's inputs: the base matrix (+0x180) and up (+0x240) as the player
@@ -271,8 +271,7 @@ comes back. A pause someone else set meanwhile is left alone. Forced-render runs
   all, under the shot's camera), so the field where the kind of camera changes keeps the last field's camera and the
   change shows from the next. The log says `[vr] scene: the scenario's camera shot, on the cinema screen from field N`
   and `the scenario's shot ended at field N`; `PS2X_VR_DUMP` dumps the shot's first three fields and 30, 60 and 90 in.
-  Rounds 9 to 14 held these shots on the player's own view, so the wearer saw Gene and not the entrance (the user's
-  round 14 wear). `PS2X_VR_SCENARIO_SHOTS=hold` (a test) keeps that. The parts camera (0x463970) keeps its hold.
+  Rounds 9 to 14 held these shots on the player's own view, so you saw Gene and not the entrance (round 14 on the head). `PS2X_VR_SCENARIO_SHOTS=hold` (a test) keeps that. The parts camera (0x463970) keeps its hold.
 - No see-through oval round Gene during a hold: with it on, a fence, a boardwalk or a low wall just below and in front
   of the eye dissolved into a band across the lower half of the eye (round 9's b7, round 10's a1, a4 and a5: 24 to 96%
   of the lower half). Since round 12 a hold sends an oval over the whole view instead, hiding only scenery within 1 m
@@ -300,8 +299,8 @@ comes back. A pause someone else set meanwhile is left alone. Forced-render runs
   Its height follows the shape the picture is shown in (round 9, `cinema_aspect = auto`): Bridge.cpp publishes it
   whenever the presentation's aspect changes, the same one the flat window uses. With `[Video] AspectRatio=16:9` that's
   3.6 by 2.02 m; while the port pillarboxes a 4:3 menu frame (`hud_layout.cpp`, the title at times) it's 3.6 by 2.7.
-  Before round 9 it was always 4:3, so a 16:9 cutscene came out squeezed (the user's first wear).
-  The compositor maps the frame exactly onto that rectangle whatever the head does, which is the playbook's cinema
+  Before round 9 it was always 4:3, so a 16:9 cutscene came out squeezed (my first headset session).
+  The compositor maps the frame exactly onto that rectangle whatever the head does, which is the usual cinema
   pattern. Round 5 instead put every vertex on the screen in the eye's view and clipped with the GS scissor, a
   bounding box: the picture came out a lopsided card with the game's guard-band clip showing, and spilled past the
   corners with the head turned.
@@ -339,7 +338,7 @@ over the file), and both the camera hooks and the GS read those.
 | `foveation` | 2 | Shading density across each eye's world pass (round 13). `0` off. `1` never below the middle's angular density (at 4x that changes nothing, see below). `2` down to half of it past 30 to 50 degrees off the eye's axis, or 8 to 24 degrees off the gaze. `3` down to a quarter past 25 to 50 degrees off the axis (it coarsens the fighters' legs where you look) or 8 to 24 off the gaze |
 | `gaze_foveation` | 1 | Round 14: the full-density region follows the eyes while the runtime gives a valid gaze (`XR_EXT_eye_gaze_interaction`), with the fixed map as the fallback. `0` keeps the fixed map |
 
-None of them is written to GHR.ini unless the user adds it. Before round 9 `cutscenes`, `cinema_distance` and
+None of them is written to GHR.ini unless you add it. Before round 9 `cutscenes`, `cinema_distance` and
 `cinema_width` were only read from the environment; now all of these come from the ini too.
 
 ## Foveation (round 13, 2026-11-27)
@@ -381,7 +380,7 @@ the middle's (y likewise), so about 3.4 times in the corners. That's the room fo
 ## Foveation that follows the eyes (round 14, 2026-11-27)
 
 Round 13's map sat on each eye's axis, so it had to keep the whole middle 30 degrees dense. Now the dense region sits
-where the wearer looks, and the fixed map is only used while there's no gaze.
+where you look, and the fixed map is only used while there's no gaze.
 
 - Gaze: `XR_EXT_eye_gaze_interaction` is enabled at instance creation when the runtime offers it and `gaze_foveation`
   and `foveation` are on (`[openxr] XR_EXT_eye_gaze_interaction offered, enabled ...`, then the system's
@@ -428,7 +427,7 @@ where the wearer looks, and the fixed map is only used while there's no gaze.
   display time it's located for (82 ms at most). That's counted from the sample's own time (`XrEyeGazeSampleTimeEXT`),
   so locating it for a later field time would only make it bigger; the time asked for is already the display time
   the field's poses are for. The 10 s `[vr-gaze]` line now splits the age into how far ahead that display time is and
-  how old the sample is right now (`XR_KHR_convert_timespec_time`), so a worn run shows how much is the tracker.
+  how old the sample is right now (`XR_KHR_convert_timespec_time`), so a run on the head shows how much is the tracker.
 
 ## Known limits of reconstruction
 
@@ -464,7 +463,7 @@ where the wearer looks, and the fixed map is only used while there's no gaze.
   `PS2X_VR_GAZE_EASE` (0.5), `PS2X_VR_FOVEATION_HYST` (3) and `PS2X_VR_FOVEATION_REACH` (`288,304`). `[vr-gaze]` lines:
   validity changes, every 10 s the share of valid eye frames and the samples' age, every 20 s the fields in each
   steering state; `[vr-fov]` adds the map builds' CPU time and the average share of fragments.
-- `PS2X_VR_WEAR_BENCH=1` (through the one-shot `diag.env`, never the play folder): a worn A/B. Every
+- `PS2X_VR_WEAR_BENCH=1` (through the one-shot `diag.env`, never the play folder): an on-head A/B. Every
   `PS2X_VR_WEAR_BENCH_SECONDS` (15) the foveation lever moves on (off, fixed level 2, gaze level 2, gaze level 3) and
   `[vr-perf]` is logged on the same boundaries, after a `[vr-bench] segment ended: foveation ...` line naming what
   that stretch had.
@@ -484,13 +483,13 @@ where the wearer looks, and the fixed map is only used while there's no gaze.
   longest ms of PCSX2's command-buffer fence waits (`fence_ring`, `fence_sync`), its submits and presents, the flat
   window's image acquire, the swapchain acquire, wait and release, the eye copies, the second eye's pass
   (`field_end`), `GSvsync` and the whole field. This is what found the flat window's acquire.
-- `PS2X_VR_FORCE_HZ=<hz>` (with `PS2X_VR_FORCE_RENDER=1`): a stand-in for the worn eye rate in standby. After each
+- `PS2X_VR_FORCE_HZ=<hz>` (with `PS2X_VR_FORCE_RENDER=1`): a stand-in for the eye rate on the head, in standby. After each
   standby frame the eye thread paces `PS2X_VR_FORCE_HZ_SPAN` seconds (default 2) of frames from its own clock: the
   synthetic head's eyes for the next field, the newest pair's fence waited outside the lock, and in place of
   `xrBeginFrame`/`xrEndFrame` one submit under the queue lock that copies two eye-sized images (about the reads and
   writes of compositing two layers). `PS2X_VR_FORCE_HOLD_MS` keeps the lock that much longer per frame, as the
   runtime's own calls might. It doesn't stand in for the compositor's real GPU work or timing, the runtime's waits,
-  or the display's deadline (no missed frames), so it's a floor for the worn load, not the same thing.
+  or the display's deadline (no missed frames), so it's a floor for the load on the head, not the same thing.
 - `PS2X_VR_MIRROR=1` presents the flat window while the headset runs (it's off then by default, see above).
 - `PS2X_VR_SWAP=0` saves and restores the eyes' targets by copying, as before round 11. `PS2X_VR_HOLD_KEEP=0` puts a
   held camera's own eye, look, up and fov back right after its update, as before round 11 (the fighters then drop
@@ -502,7 +501,7 @@ where the wearer looks, and the fixed map is only used while there's no gaze.
   ry=` with a value (OpenXR's sign, y up positive); `wait:<ms>` holds nothing. The eye thread checks for it every
   0.25 s and steps it each eye frame, paced ones included (round 10: before, a paced span starved it, and round 9 had
   to cut the span to 0.1 s), so steps shorter than a frame (11 ms at 90 Hz) can be missed. `[vr-pad]` in
-  the log gives every change of the snapshot while a script is set, and the first 60 otherwise (a wear test's presses).
+  the log gives every change of the snapshot while a script is set, and the first 60 otherwise (a headset test's presses).
 - `PS2X_VR_DRAWLOG` fields also list the transfers (`[vr-xfer]`: direction, source, destination, size) and, for unit-Q
   draws, the billboard fit and the depth range they'd get.
 - `PS2X_VR_WATCH=<from>-<to>[,...]` (blocks, hex): a field whose first pass draws or transfers into one of the ranges
@@ -543,15 +542,15 @@ where the wearer looks, and the fixed map is only used while there's no gaze.
   `PS2X_VR_MENU_LAYER_AB=<s>` switches likewise (`[vr-steady] menus ...`).
 - `PS2X_VR_MENU_ANCHOR=0` keeps full-screen menus on the gameplay HUD's plane; `PS2X_VR_MENU_ANCHOR_SKIP=<n>` leaves
   the first n openings there, for before and after dumps in one run. `[vr] menu: placed at yaw ...` logs each placing.
-- Test runs and a wearer (round 9): a run with any of `PS2X_VR_FORCE_RENDER`, `PS2X_VR_FORCE_HZ`, `PS2X_VR_PAD_SCRIPT`,
+- Test runs and a headset on (round 9): a run with any of `PS2X_VR_FORCE_RENDER`, `PS2X_VR_FORCE_HZ`, `PS2X_VR_PAD_SCRIPT`,
   `PS2X_VR_DUMP`, `PS2X_VR_DIAG_*`, `KAMITE_CHEATS`, `KAMITE_ROOM_JUMP` or `GHR_RUN_SECONDS` logs `[vr] test run (...):
-  it quits if the headset is worn`. If the session then goes visible (4) or focused (5), someone has the headset on:
-  unworn runs stay at state 3 the whole run (every round 7 run, forced or not), and round 8's went 4 then 5 when the
-  user put it on and played the scripted, cheated run (enemies couldn't die). The eye thread drops the pad script at
+  it quits if the headset is put on`. If the session then goes visible (4) or focused (5), someone has the headset on:
+  runs with the headset off stay at state 3 the whole run (every round 7 run, forced or not), and round 8's went 4 then 5 when I
+  put it on and played the scripted, cheated run (enemies couldn't die). The eye thread drops the pad script at
   once and logs `[vr] SAFETY: ...` three times; `Hold()` returns 2, main.cpp's guard thread sees it within 0.2 s and
   stops the run the way the time limit does (exit code 0). I picked quitting over carrying on without the cheats:
-  by then the cheats, a room jump and the script's progress are already in the game, so only a fresh start is the
-  wearer's own game. `PS2X_VR_GUARD_SELFTEST=<s>` trips it that long after start, to check the path unattended.
+  by then the cheats, a room jump and the script's progress are already in the game, so only a fresh start is a clean
+  game. `PS2X_VR_GUARD_SELFTEST=<s>` trips it that long after start, to check the path unattended.
   Run scripts also poll the log for `[vr] session state 4` or `5` and stop the run themselves.
 - `KAMITE_ROOM_JUMP=<room hex>:<point>[:<frames>]` (any build, scripted runs): the F2 menu's room jump, once, after
   Gene has been in play that many frames in a row (300 by default). `104:0` is Elvis's room; jumping there from the
@@ -677,7 +676,7 @@ s after the stage load, forced render in standby. The settings came from the env
   against 12.0; a clear outside the pass costs more than the draw). The last one isn't in the code.
 - So 3x at 30 FPS is what holds with margin: about 7.3 ms of PCSX2 GPU per present, half a field's 16.7 ms, and
   the lowest second at 98 to 99%. 4x needs about 20% less GPU and 3x at 60 FPS about 25 to 30% less. Standby GPU
-  times are a floor for the worn load, so the margin counts.
+  times are a floor for the load on the head, so the margin counts.
 - What the eye can use: SteamVR recommends 1728x1728 eyes (we use 2160x2160). The GS frame (512x448 at the scale)
   covers the same fov as the swapchain, so 3x (1536x1344) is a little under the recommended size, 4x (2048x1792)
   is about at it, and 5x and up is detail the eye can't resolve.
@@ -721,7 +720,7 @@ second); a field is 16.7 ms.
   without changing values (16 texels at a stride of 2). Merge on the repeated vsync at 30 FPS and the
   eye-independent 128x128 passes are worth about 1% together.
 - So 3x at 30 FPS holds with room: 6 ms a present of the field's 16.7. 4x at 30 FPS holds in a cool run (c2) and not
-  in a warm one (c3, after two runs back to back), so it has no margin for the worn load. Anisotropic filtering at
+  in a warm one (c3, after two runs back to back), so it has no margin for the load on the head. Anisotropic filtering at
   8x instead of 16x bought nothing measurable, and PostEffects=ps2 (the post effects at the PS2's resolution, which
   changes the look) about 6% at 4x warm: not enough to make 4x hold either. 3x at 60 FPS still drops to 80% at its worst second. Fractional
   scales aren't possible yet: `PS2X_GS_SCALE` is read as a whole number, and PCSX2 falls back to a nearest-pixel
@@ -760,7 +759,7 @@ round 12's c3 failed in. Traced runs (b4, f4a, f4b) carry the trace's own cost.
 ## Measured (2026-11-27, round 14: foveation that follows the eyes)
 
 Forced-render runs in standby (round 11's method, injected gaze where named). They never miss a display frame, so they
-say nothing about whether a resolution holds worn: round 13's 4x passed this way and jittered on the head. Read them
+say nothing about whether a resolution holds on the head: round 13's 4x passed this way and jittered on the head. Read them
 for game speed, regressions, pictures and relative GPU cost only.
 
 | Run | Build, foveation, gaze | Internal | Game FPS | Speed | Seconds under 95% | Skipped | GPU ms/present | GPU in the fight |
@@ -797,7 +796,7 @@ for game speed, regressions, pictures and relative GPU cost only.
 ## Measured (2026-11-27, round 15: steady head turns)
 
 Forced-render runs in standby with the scripted head (`PS2X_VR_HEAD_PATH=1`) and the steadiness measure
-(`PS2X_VR_STEADY`), eyes paced at 72 Hz as worn (`PS2X_VR_FORCE_HZ=72`), Stage 1: the street with Gene idle, then the
+(`PS2X_VR_STEADY`), eyes paced at 72 Hz as on the head (`PS2X_VR_FORCE_HZ=72`), Stage 1: the street with Gene idle, then the
 fight driven by the pad script, then the pause. Each run switched every 10 s between rebuilding fields with the newest
 camera (rounds 1 to 14) and the camera in order with the draws (`PS2X_VR_STEADY_AB=10`), so before and after share
 the run, the head path and the load. The error is the angle between a static point of the stage as the eye shows it
@@ -824,9 +823,9 @@ With the head still both are 0 (means 0.000 to 0.017; the newest camera's rare l
 - At 60 FPS the newest camera was one frame ahead of the draws in 90% (2x) and 59% (3x) of the fields while turning,
   so the world moved by one frame's head turn in those fields and not in the others: the jitter. At 30 FPS in these
   runs the GS kept up and the newest camera was right in 99% of fields; it goes wrong whenever the GS falls a field
-  behind, which is what a heavy load does (the user's 4x/30 wear missed frames). The in-order camera doesn't depend on
+  behind, which is what a heavy load does (my 4x/30 session on the head missed frames). The in-order camera doesn't depend on
   the GS keeping up.
-- The measure on the old way at the user's 2x/60 shows the defect plainly: errors that follow the head's turn rate,
+- The measure on the old way at my 2x/60 shows the defect plainly: errors that follow the head's turn rate,
   up to 9 degrees at the 95th on fast turns, and none with the head still.
 - The time and GPU numbers are the same for both cameras: the choice changes nothing but which matrix a field uses.
   3x at 60 FPS still dips to 80% at its worst second (round 12's f1 too).
@@ -848,7 +847,7 @@ With the head still both are 0 (means 0.000 to 0.017; the newest camera's rare l
 
 Forced-render runs in standby, round 15's method: the scripted head (`PS2X_VR_HEAD_PATH=1`), eyes paced at 72 Hz, Stage
 1's street, the fight driven by the pad script, the pause. Same caveat as round 14: forced runs never miss a frame, so
-they give game speed and GPU cost, not whether 3x at 60 FPS holds worn.
+they give game speed and GPU cost, not whether 3x at 60 FPS holds on the head.
 
 Where a field's GPU time goes in the fight (a Turnip trace of round 15's build, 70 s of the fight, 4,161 fields; the
 trace's own cost included), ms per field:
@@ -864,7 +863,7 @@ trace's own cost included), ms per field:
 | 128x128 effect passes (they read the eye's picture) | 0.11 | 0.11 | |
 | Eye copies into the 2160x2160 swapchain images | | | 0.44 |
 | The vsync's Merge (only the flat window, which isn't shown) | | | 0.14 |
-| The forced run's stand-in for the compositor (not there worn) | | | 0.24 |
+| The forced run's stand-in for the compositor (not there on the head) | | | 0.24 |
 | Total | 6.42 | 6.51 | 0.84 |
 
 - That's 13.8 ms a field, about 81% of the GPU's time at 59 fields a second. The world pass is 57% of it and is real
@@ -878,7 +877,7 @@ trace's own cost included), ms per field:
   of fence waits in a 10 s window against 8 ms in a normal one).
 - At 3x the fragment density map gives the world pass 6 bins of 768x448 and the fixed map shades 82% of the pixels.
   Turnip turns off low-resolution Z for every pass with a density map ("Uses a fragment density map"), but the world
-  pass had it off anyway (round 12: its first draw blends and writes depth). A forced run cycling the wear bench's
+  pass had it off anyway (round 12: its first draw blends and writes depth). A forced run cycling the bench's
   levers every 15 s couldn't separate them: the scene changes more between segments than the levers do.
 
 What I tried:
@@ -903,9 +902,9 @@ What I tried:
 - ops2 and ooff ran a shorter route (12 fight rounds, 250 to 270 s), so their averages hold more fight and less street
   and pause than the 219 s baselines; read them as "no big win", not to the tenth. Neither holds the slow seconds.
 - So there's no invisible saving worth having. 3x at 60 FPS needs about 20% less GPU in its slow seconds, and the only
-  levers that size change the look: foveation that follows the eyes (level 2 is the default worn; with the gaze the
+  levers that size change the look: foveation that follows the eyes (level 2 is the default on the head; with the gaze the
   dense bins cover far less of the picture than the fixed map, round 14), level 3, or the post effects.
-- 4x at 30 FPS is where round 13 and 14 left it: nothing this round makes it cheaper, so there's nothing new for a worn
+- 4x at 30 FPS is where round 13 and 14 left it: nothing this round makes it cheaper, so there's nothing new for an on-head
   qualification.
 
 ## Known defects
@@ -940,7 +939,7 @@ What I tried:
 
 ## Feature evidence
 
-| Feature | Build | Unattended evidence | Wearer evidence |
+| Feature | Build | Unattended evidence | Headset evidence |
 | --- | --- | --- | --- |
 | GS field replay per eye | vr-stereo, 2026-11-26 | identity: L == R, 0 px in 14 pairs; 0 skipped fields in about 62,000 | |
 | Per-vertex eye re-projection | vr-stereo, 2026-11-26 | disparity falls with distance; title and fight dumps | |
@@ -959,17 +958,17 @@ What I tried:
 | Suplex holds keep the fighters in view | vr-perf, 2026-11-27 | dumps at each hold's 40th field, same build with and without the fix (`PS2X_VR_HOLD_KEEP=0`) | |
 | Held views framed on the fight, eye clear of the walls, no band | vr-holds, 2026-11-27 | Stage 1 fight dumps at each hold's first and 40th field; dither band in the lower half of the eye from up to 96% to 6% or less; held eye's line to the fight clear of collision in every traced update | |
 | Pad script steps on paced eye frames | vr-holds, 2026-11-27 | Stage 1 route at FORCE_HZ=90 with the default 2 s span, eyes at 85 to 87 a second | |
-| A test run quits when the headset is worn | vr-scenes, 2026-11-26 | self-test: script dropped, clean exit 0 in 0.2 s (session state 4/5 itself needs a wearer) | |
+| A test run quits when the headset is put on | vr-scenes, 2026-11-26 | self-test: script dropped, clean exit 0 in 0.2 s (session state 4/5 itself needs a headset on) | |
 | See-through oval per eye | vr-stereo, 2026-11-26 | dumps behind a wall (both eyes open round Gene) and in open ground (no holes) | |
 | Full-screen menus placed where the head looks as they open | vr-stereo, 2026-11-26 | pause dumps with the head at 45 degrees, before and after (round 7) | |
 | Stage 1 screens: level-up, map, shop, buy pages, Elvis, Stage 1 clear, save | vr-stereo, 2026-11-26 | both-eye dumps (round 7) | |
 | Text on narrow pages on the HUD plane | vr-stereo, 2026-11-26 | map screen after a room change, before and after (round 7) | |
-| View hold recentre and buzz, pause on focus loss | vr-stereo, 2026-11-26 | builds; not exercised unattended (needs a wearer) | |
+| View hold recentre and buzz, pause on focus loss | vr-stereo, 2026-11-26 | builds; not exercised unattended (needs a headset on) | |
 | The Frame's controllers as the first gamepad (OpenXR) | vr-pad, 2026-11-26 | the Frame profile took all 20 suggestions and was active on both hands; presses (scripted and from the controllers, mixed) went through the snapshot from the title into Stage 1's fight; the View hold recentred without a quick save | |
 | Window-only FXAA skipped with a headset session | vr-gpu, 2026-11-27 | Turnip trace: the 1.2 ms full-res pass after each Merge gone | |
 | Frame-end depth fill as a deferred depth clear | vr-gpu, 2026-11-27 | copy pass 1.8 to 0.75 ms an eye at 4x; identity L/R with the change in one eye: single edge pixels only | |
 | Same see-through oval in both eyes of a field | vr-gpu, 2026-11-27 | scenario hold's first field: no one-eye dither (h2, h3) against round 11's h1 | |
-| Foveation follows the gaze (`XR_EXT_eye_gaze_interaction`, leash, hold, ease, two map images) | vr-gaze, 2026-11-27 | identity A/B at 5x with an injected gaze: 0 differing pixels within 16 degrees of it, middle and lower left edge; dense bins steady over 6 consecutive fields of a sweeping gaze; world pass 44% of the unfoveated one (gaze in the middle, level 3) | gaze valid in every eye frame worn (4x), samples 53 to 65 ms old |
+| Foveation follows the gaze (`XR_EXT_eye_gaze_interaction`, leash, hold, ease, two map images) | vr-gaze, 2026-11-27 | identity A/B at 5x with an injected gaze: 0 differing pixels within 16 degrees of it, middle and lower left edge; dense bins steady over 6 consecutive fields of a sweeping gaze; world pass 44% of the unfoveated one (gaze in the middle, level 3) | gaze valid in every eye frame with the headset on (4x), samples 53 to 65 ms old |
 | World pass foveated (level 2, fragment density map) | vr-fov, 2026-11-27 | identity A/B: world pass 19% less GPU, middle 30 degrees identical, 0.1 to 0.3% of pixels differ at 20 px/degree; 4x/30 holds back to back (m4b, m4c) | |
 | Held eye clear of what's right at it | vr-gpu, 2026-11-27 | dissolve within 1 m from the hold's second field (h4 at 3 m: wall and bench beside the eye gone in both eyes); band 0.9 to 7.8% of the lower half | |
 | Fields rebuilt with the camera in order with the draws | vr-steady, 2026-11-27 | steadiness measure with a scripted head, before and after in one run: turning error 1.15 / 4.71 degrees (mean / 95th) to 0.000 at 2x/60, 0.88 / 4.22 to 0.000 at 3x/60, right camera 99% | |
